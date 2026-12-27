@@ -1,0 +1,695 @@
+namespace golden
+
+@derive(Copy, Eq) priv enum Signal { Metrics, Logs, Traces, Profiles }
+
+priv struct Config {
+    signal: Signal = .Metrics
+    traces_window: u64 = 0
+    profiles_window: u64 = 0
+    traces_retention: u64 = 0
+    profiles_retention: u64 = 0
+    logs_window: u64 = 0
+    logs_retention: u64 = 0
+    root: str
+    remote: str
+    ingest_token: str = ""
+    query_token: str = ""
+    format: u64
+    window: u64
+    budget: u64
+    index_budget: u64 = 33554432
+    cache_budget: u64 = 8388608
+    seal_ms: u64 = 100
+    local_policy: Policy = Policy {}
+    remote_policy: Policy = Policy {}
+    retention: u64 = 0
+    fan: u64 = 1
+}
+
+priv struct Entry {
+    id: u64
+    manifest: Option<Manifest> = .None
+    cold: bool = false
+    bloom: Option<Vec<u8>> = .None
+    meta: u64 = 0
+    size: u64
+    sealed: u64 = 0
+    live_rows: u64 = 0
+    raw_removed: bool = false
+}
+
+priv struct Buffered {
+    id: u64 = 0
+    batches: Vec<Batch> = []
+    weight: u64 = 0
+    queue_ns: u64 = 0
+    validation_ns: u64 = 0
+}
+
+priv struct Catalog {
+    index_bytes: u64 = 0
+    oldest_filter: u64 = 0
+    first_local: u64 = 0
+    entries: Vec<Entry> = []
+    head: u64 = 0
+    floor: u64 = 0
+    reserved: u64 = 0
+    busy: u64 = 0
+    compacted: u64 = 0
+    maintenance_errors: u64 = 0
+    last: u64 = 0
+    used: u64 = 0
+    charged: u64 = 0
+    pending: u64 = 0
+    failed: bool = false
+    sweep: u64 = 0
+    deadline: u64 = 0
+    active: u64 = 0
+    pending_bytes: u64 = 0
+    commits: u64 = 0
+    validation_ns: u64 = 0
+    queue_ns: u64 = 0
+    catalog_wait_ns: u64 = 0
+    wal_ns: u64 = 0
+    active_weight: u64 = 0
+    cached: Vec<Buffered> = []
+    cached_bytes: u64 = 0
+    replayed: u64 = 0
+    accepted: u64 = 0
+}
+
+@derive(Copy) priv struct Stores {
+    metrics: view Engine
+    logs: view Engine
+    traces: view Engine
+    profiles: view Engine
+}
+
+priv struct Engine {
+    disk: view std.sync.Atomic<u64>
+    config: Config
+    writes: view std.sync.Channel<Write>
+    state: view std.sync.Channel<Catalog>
+    scanning: view std.sync.Atomic<bool>
+    seal: view std.sync.Channel<u8>
+    publish: view std.sync.Channel<u8>
+}
+
+priv fn now() -> u64 needs { std.sys.Clock } {
+    (std.sys.Clock.wall().ns / 1000000000).to_u64()
+}
+
+priv fn get(c: Config, key: str) -> Vec<u8> needs { Native } fails { Invalid } {
+    let response = Native.request("${c.remote}/$key",0,b"",10000)
+    if response.len == std.u64.MAX-1 && (key == "HEAD" || key == "FLOOR") { return b"0" }
+    consume(response)?
+}
+
+priv fn upload(c: Config, key: str, data: [u8]) -> bool needs { Native } {
+    (try consume(Native.request("${c.remote}/$key",1,data,10000))).is_ok()
+}
+
+priv fn drop(c: Config, key: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.remove("${c.root}/$key")?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(c.root))?
+}
+
+priv fn number(s: str) -> u64 fails { Invalid } {
+    let value: Option<u64> = try std.num.parse_u64(s)
+    let .Some(n) = value else { fail Invalid {} }
+    n
+}
+
+// The directory is locked throughout recovery. Take one inventory instead
+// of probing every possible suffix on disk for each manifest.
+@derive(Copy)
+priv struct Files {
+    wal: bool = false
+    manifest: bool = false
+    segment: bool = false
+    roll: bool = false
+}
+
+// Keep the newest decoded filters. Older filters remain in the local
+// manifest and are read outside the catalog lock only for ID queries.
+priv fn trim_index(mut cat: Catalog, index: u64, limit: u64) {
+    let .Some(bits) = cat.entries[index].bloom else { return }
+    let charged = bits.len(); cat.index_bytes += charged
+    if cat.index_bytes <= limit { return }
+    let i = locate(cat,cat.oldest_filter)
+    while i <= index && cat.index_bytes > limit {
+        if cat.entries[i].bloom is .Some(old) {
+            let released = old.len(); cat.index_bytes -= released
+            cat.entries[i].bloom = .None
+            cat.entries[i].cold = true
+        }
+        cat.oldest_filter = cat.entries[i].id+1
+        i += 1
+    }
+}
+
+priv fn recover(c: Config) -> Catalog needs { std.sys.Fs, Native } fails { std.sys.IoError, std.Malformed, Invalid, std.json.Bad } {
+    let root = c.root
+    let mode = store_mode(c)
+    if std.sys.Fs.exists("$root/mode")? {
+        if std.sys.Fs.read_text("$root/mode")? != mode { fail Invalid {} }
+    } else {
+        let listing = std.sys.Fs.list_lossless(root)?
+        if !listing.entries.is_empty() || !listing.invalid.is_empty() { fail Invalid {} }
+        std.sys.Fs.write("$root/mode",std.bytes.of_str(mode))?
+    }
+    // A crash between the two expiry syncs can leave a body without
+    // its manifest. Only reclaim files named by the durable expiry intent.
+    if std.sys.Fs.exists("$root/expiring")? {
+        let expired = std.json.decode_bytes<Vec<str>>(std.sys.Fs.read("$root/expiring")?)?
+        for file in expired {
+            let id = number(file.split(".")[0])?
+            if file != "$id.seg" && file != "$id.roll" { fail Invalid {} }
+            if !std.sys.Fs.exists("$root/$id.json")? && std.sys.Fs.exists("$root/$file")? {
+                std.sys.Fs.remove("$root/$file")?
+            }
+        }
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(root))?
+        drop(c,"expiring")?
+    }
+    let cat = Catalog {}
+    if !c.remote.is_empty() {
+        if !std.sys.Fs.exists("$root/published")? {
+            let marker = get(c,"HEAD")?
+            let _ = number(std.text.from_utf8_slice(marker)?)?
+            let floor = get(c,"FLOOR")?
+            if number(std.text.from_utf8_slice(floor)?)? > number(std.text.from_utf8_slice(marker)?)? { fail Invalid {} }
+            std.sys.Fs.write("$root/floor",floor)?
+            std.sys.Fs.write("$root/published",marker)?
+        }
+        cat.head = number(std.sys.Fs.read_text("$root/published")?)?
+        if std.sys.Fs.exists("$root/floor")? { cat.floor = number(std.sys.Fs.read_text("$root/floor")?)? }
+        if cat.floor > cat.head || cat.head == std.u64.MAX { fail Invalid {} }
+    }
+    let ids = Vec.new<u64>()
+    let files = Map.new<u64,Files>()
+    for file in std.sys.Fs.list(root)? {
+        let name = file.name
+        if !name.ends_with(".wal") && !name.ends_with(".json") && !name.ends_with(".seg") && !name.ends_with(".roll") { continue }
+        let parts = name.split(".")
+        let id = number(parts[0])?
+        if parts.len() != 2 || id == 0 || id == std.u64.MAX || parts[0] != "$id" { fail Invalid {} }
+        let f = files.lookup(id) ?? Files {}
+        if parts[1] == "wal" { f.wal = true; ids.push(id) }
+        else if parts[1] == "json" { f.manifest = true; ids.push(id) }
+        else if parts[1] == "seg" { f.segment = true }
+        else { f.roll = true }
+        files.insert(id,f)
+    }
+    for id in cat.floor+1..=cat.head {
+        let f = files.lookup(id) ?? Files {}
+        if !f.manifest {
+            std.sys.Fs.write("$root/$id.json",get(c,"$id.json")?)?
+            f.manifest = true
+            files.insert(id,f)
+            ids.push(id)
+        }
+    }
+    ids.sort()
+    for id in ids {
+        if id == cat.last { continue }
+        // S3 publication advances one ID at a time. A gap would strand all later data.
+        if !c.remote.is_empty() && id > cat.floor && id != std.num.max(cat.last,cat.floor)+1 { fail Invalid {} }
+        cat.last = id
+        let key = "$root/$id"
+        let .Some(f) = files.lookup(id) else { fail Invalid {} }
+        let wal = f.wal
+        let segment = f.segment
+        let entry = Entry { id, size: 0 }
+        if wal && !segment && id > cat.head && f.manifest {
+            drop(c,"$id.json")?
+            f.manifest = false
+        }
+        if f.manifest {
+            if cat.pending > 0 { fail Invalid {} }
+            let data = std.sys.Fs.read("$key.json")?
+            let m = std.json.decode_bytes<Manifest>(data)?
+            if m.id != id || m.format > 1 || m.first > m.last || m.count == 0 { fail Invalid {} }
+            if m.local_roll is .Some(r) {
+                if r.step == 0 || r.count == 0 || r.count > m.count { fail Invalid {} }
+            }
+            if m.remote_roll is .Some(r) {
+                if r.step == 0 || r.count == 0 || r.count > m.count { fail Invalid {} }
+            }
+            if m.format == 1 && Native.parquet() == 0 { fail Invalid {} }
+            entry.meta = data.len()
+            let suffix = local_suffix(m)
+            if m.replaces is .Some(first) {
+                if !c.remote.is_empty() || first == 0 || first >= id || id-first >= 16 { fail Invalid {} }
+                if segment || locate(cat,first) < cat.entries.len() {
+                    let bytes = std.sys.Fs.read("$key.roll")?
+                    let count = m.count
+                    let checksum = m.checksum
+                    if m.local_roll is .Some(r) { count = r.count; checksum = .Some(r.checksum) }
+                    if checksum != .Some(std.hash.xxh64(bytes,count)) { fail Invalid {} }
+                    discard_sources(c,first,id)?
+                    forget_sources(mut cat,first,id)
+                }
+            } else if m.local_roll is .Some(r) && segment {
+                let bytes = std.sys.Fs.read("$key.roll")?
+                if std.hash.xxh64(bytes,r.count) != r.checksum { fail Invalid {} }
+                drop(c,"$id.seg")?
+            }
+            if suffix == "seg" && f.roll { drop(c,"$id.roll")? }
+            if (suffix == "roll" && f.roll) || (suffix == "seg" && segment) {
+                let stat = std.sys.Fs.stat("$key.$suffix")?
+                entry.size = stat.len
+                entry.sealed = (stat.modified.ns / 1000000000).to_u64()
+                if suffix == "roll" { entry.sealed = m.sealed ?? entry.sealed }
+            } else if id > cat.head { fail Invalid {} }
+            else if id <= cat.floor {
+                drop(c,"$id.json")?
+                continue
+            }
+            // Pre-policy remote manifests have no seal timestamp. Start
+            // their retention clock at local discovery if no body remains.
+            if m.sealed.is_none() && entry.sealed == 0 {
+                let stat = std.sys.Fs.stat("$key.json")?
+                entry.sealed = (stat.modified.ns / 1000000000).to_u64()
+            }
+            entry.bloom = unpack_filter(mut m)
+            entry.manifest = .Some(m)
+            if wal { drop(c,"$id.wal")? }
+        } else {
+            entry.size = std.sys.Fs.stat("$key.wal")?.len
+            cat.pending_bytes += entry.size
+            cat.pending += 1
+        }
+        if entry.size > 0 && cat.first_local == 0 { cat.first_local = id }
+        cat.used += entry.size + entry.meta
+        cat.entries.push(entry)
+        trim_index(mut cat,cat.entries.len()-1,c.index_budget)
+    }
+    cat.last = std.num.max(cat.last,cat.floor)
+    cat
+}
+
+priv fn scan_active(flag: std.sync.Atomic<bool>) -> bool { flag.load(.Acquire) }
+
+priv fn filter_size(e: Entry) -> u64 { if e.bloom is .Some(bits) { bits.len() } else { 0 } }
+
+priv fn evict(db: Engine, mut cat: Catalog, incoming: u64) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let c = db.config
+    let t = now()
+    let other = disk_used(db.disk)-cat.charged+cat.reserved
+    let budget = c.budget-std.num.min(c.budget,other)
+    if cat.sweep == t && cat.used <= budget && incoming <= budget-cat.used { return }
+    let remote = !c.remote.is_empty()
+    // A local snapshot has no remote copy to fall back to during expiry.
+    let pinned = scan_active(db.scanning)
+    if !remote && pinned { return }
+    cat.sweep = t
+    let expired = Vec.new<str>()
+    let evicted = false
+    let start = locate(cat,cat.first_local)
+    for i in start..cat.entries.len() {
+        if cat.entries[i].size != 0 { break }
+        start += 1
+    }
+    if start < cat.entries.len() { cat.first_local = cat.entries[start].id }
+    else { cat.first_local = cat.last+1 }
+    for i in start..cat.entries.len() {
+        if remote && cat.entries[i].id > cat.head { break }
+        if cat.entries[i].size == 0 || (cat.busy != 0 && cat.entries[i].id >= cat.busy && cat.entries[i].id-cat.busy < c.fan) { continue }
+        let .Some(m) = cat.entries[i].manifest else { continue }
+        let backed = remote && cat.entries[i].id > cat.floor
+        if pinned && !backed { continue }
+        let need = if cat.used > budget { 1 } else { incoming }
+        let free = budget - std.num.min(budget,cat.used)
+        if !evictable(cat.entries[i].id,cat.head,cat.entries[i].sealed,t,c.window,need,free,backed) { continue }
+        let file = "${cat.entries[i].id}.${local_suffix(m)}"
+        if backed {
+            std.sys.Fs.remove("${c.root}/$file")?
+            evicted = true
+        } else {
+            expired.push(move file)
+            let released = filter_size(cat.entries[i])
+            cat.index_bytes -= released
+            cat.used -= cat.entries[i].meta
+        }
+        cat.used -= cat.entries[i].size
+        cat.entries[i].size = 0
+    }
+    if evicted && expired.is_empty() { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(c.root))? }
+    if !expired.is_empty() {
+        // Commit manifest removal before reclaiming the corresponding data.
+        std.sys.Fs.write("${c.root}/expiring",std.bytes.of_str(std.json.encode(expired)))?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(c.root))?
+        for file in expired {
+            let id = file.split(".")[0]
+            std.sys.Fs.remove("${c.root}/$id.json")?
+        }
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(c.root))?
+        for file in expired { std.sys.Fs.remove("${c.root}/$file")? }
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(c.root))?
+        drop(c,"expiring")?
+        let floor = cat.floor
+        cat.entries.retain { e => e.size != 0 || (remote && e.id > floor) }
+    }
+}
+
+// Each signal owns its catalog. Reserve shared space before starting I/O,
+// then reconcile actual sizes on every catalog return, including failures.
+priv fn disk_used(disk: std.sync.Atomic<u64>) -> u64 { disk.load(.Acquire) }
+
+priv fn account(disk: std.sync.Atomic<u64>, mut cat: Catalog) {
+    let total = cat.used+cat.reserved
+    if total > cat.charged { let _ = disk.fetch_add(total-cat.charged,.AcqRel) }
+    if total < cat.charged { let _ = disk.fetch_sub(cat.charged-total,.AcqRel) }
+    cat.charged = total
+}
+
+priv fn reserve(db: Engine, mut cat: Catalog, size: u64) -> bool {
+    account(db.disk,mut cat)
+    claim(db.disk,mut cat,db.config.budget,size)
+}
+
+priv fn claim(disk: std.sync.Atomic<u64>, mut cat: Catalog, budget: u64, size: u64) -> bool {
+    loop {
+        let used = disk_used(disk)
+        if used > budget || size > budget-used { return false }
+        if disk.compare_exchange(used,used+size,.AcqRel,.Acquire).1 {
+            cat.charged += size
+            return true
+        }
+    }
+}
+
+priv fn reclaim(peer: Engine, size: u64) needs { std.sys.Fs, std.sys.Clock } {
+    // Never wait for a second catalog while holding the first.
+    let .Ok(other) = peer.state.try_recv() else { return }
+    if (try evict(peer,mut other,size)).is_err() { other.failed = true }
+    restore(peer,move other)
+}
+
+priv fn restore(db: Engine, move cat: Catalog) {
+    account(db.disk,mut cat)
+    let _ = db.state.send(move cat)
+}
+
+// Keep only complete runs of parsed requests. When the soft memory
+// budget is exhausted, the durable log remains the source of truth.
+priv fn remember(mut cat: Catalog, id: u64, fresh: bool, move group: Buffered, limit: u64) {
+    if fresh { cat.cached.push(Buffered { id }) }
+    let n = cat.cached.len()
+    if n == 0 || cat.cached[n-1].id != id { return }
+    if cat.cached_bytes+group.weight > limit {
+        cat.cached_bytes -= cat.cached[n-1].weight
+        cat.cached.truncate(n-1)
+        return
+    }
+    cat.cached_bytes += group.weight
+    cat.cached[n-1].weight += group.weight
+    cat.cached[n-1].batches.append_move(move group.batches)
+}
+
+priv fn commit(db: Engine, stores: Stores, move wal: Vec<u8>, move group: Buffered) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let wait_start = std.sys.Clock.now()
+    let .Ok(cat) = try db.state.recv() else { return false }
+    let waited = std.sys.Clock.now()-wait_start
+    defer restore(db,move cat)
+    let c = db.config
+    let size = wal.len()
+    let count = group.batches.len()
+    if cat.failed { return false }
+    if (try evict(db,mut cat,size)).is_err() {
+        cat.failed = true
+        return false
+    }
+    if cat.last >= std.u64.MAX-1 || cat.pending >= 256 || cat.pending_bytes+size > 33554432 { return false }
+    if !reserve(db,mut cat,size) {
+        if c.signal != .Metrics { reclaim(stores.metrics,size) }
+        if c.signal != .Logs { reclaim(stores.logs,size) }
+        if c.signal != .Traces { reclaim(stores.traces,size) }
+        if c.signal != .Profiles { reclaim(stores.profiles,size) }
+        if !reserve(db,mut cat,size) { return false }
+    }
+    let t = std.sys.Clock.now()
+    // Consolidate before publication. The oldest request still sets the
+    // deadline, and each commit still syncs its WAL before acknowledging.
+    let frames = if c.remote.is_empty() { 16u64 } else { 64u64 }
+    let target = if c.remote.is_empty() { 524288u64 } else if c.signal == .Traces { 2097152u64 } else { 1048576u64 }
+    let fresh = cat.deadline <= t || cat.active+count > frames || cat.active_weight+group.weight > 67108864 || cat.entries[cat.entries.len()-1].size+size > target
+    let id = if fresh { cat.last+1 } else { cat.last }
+    let wal_start = std.sys.Clock.now()
+    if (try persist("${c.root}/$id.wal",fresh,move wal)).is_err() {
+        cat.failed = true
+        return false
+    }
+    cat.wal_ns += std.sys.Clock.now()-wal_start
+    cat.catalog_wait_ns += waited
+    cat.queue_ns += group.queue_ns
+    cat.validation_ns += group.validation_ns
+    if fresh {
+        cat.last = id
+        cat.entries.push(Entry { id, size: 0 })
+        cat.pending += 1
+        cat.deadline = t + c.seal_ms*1000000
+        cat.active = 0
+        cat.active_weight = 0
+    }
+    cat.active_weight += group.weight
+    let index = cat.entries.len()-1
+    for b in group.batches { cat.entries[index].live_rows += b.rows.len() }
+    remember(mut cat,id,fresh,move group,c.cache_budget)
+    cat.entries[index].size += size
+    cat.used += size
+    cat.active += count
+    cat.accepted += count
+    cat.commits += 1
+    cat.pending_bytes += size
+    if cat.active >= frames || cat.entries[index].size >= target { cat.deadline = 0 }
+    let _ = db.seal.try_send(1)
+    true
+}
+
+priv fn take_group(mut cat: Catalog, index: u64) -> Buffered fails { Invalid } {
+    let id = cat.entries[index].id
+    if !cat.cached.is_empty() && cat.cached[0].id == id {
+        let .Ok(group) = try cat.cached.remove(0) else { fail Invalid {} }
+        cat.cached_bytes -= group.weight
+        return move group
+    }
+    cat.replayed += 1
+    Buffered { id }
+}
+
+priv struct Prepared {
+    manifest: Manifest
+    size: u64
+}
+
+// Only write the segment here. Until its manifest commits, the WAL is
+// authoritative and a restart can replace this file safely.
+priv fn prepare(c: Config, move group: Buffered, mut enc: Encoder) -> Prepared
+    needs { std.sys.Fs, Native } fails { std.sys.IoError, Invalid, proto.Error } {
+    let id = group.id
+    let batches = move group.batches
+    let key = "${c.root}/$id"
+    let batch = if batches.is_empty() { replay(std.sys.Fs.read("$key.wal")?,c.signal,!c.remote.is_empty())? }
+        else if batches.len() == 1 {
+            let .Ok(single) = try batches.pop() else { fail Invalid {} }
+            move single
+        } else {
+            let out = Batch {}
+            let ids = MergeIds {}
+            for b in move batches { merge(mut out,mut ids,move b)? }
+            move out
+        }
+    encode_segment(batch,c.format,c.signal != .Metrics,mut enc)?
+    let data = enc.output
+    let m = describe(batch.rows,id,c.format)
+    m.checksum = .Some(std.hash.xxh64(data,m.count))
+    if !c.remote.is_empty() && c.format == 0 {
+        m.columns = .Some(column_map(data,m.count)?)
+    }
+    let keys = if c.signal == .Logs { batch.log_keys.view_of() } else { batch.span_keys.view_of() }
+    if !c.remote.is_empty() && !keys.is_empty() {
+        m.trace_filter = .Some(trace_filter(keys,m.checksum ?? 0))
+    }
+    std.sys.Fs.write("$key.seg",data)?
+    let size = data.len()
+    // Do not pin a large one-off export for the life of the process.
+    if enc.dict.view_of().len()+enc.raw.len()+size > 4194304 { enc = encoder() }
+    Prepared { manifest: m, size }
+}
+
+priv fn commit_manifest(c: Config, ready: Prepared) -> Entry needs { std.sys.Fs, std.sys.Clock }
+    fails { std.sys.IoError } {
+    let m = ready.manifest.clone()
+    let id = m.id
+    let sealed = now()
+    m.sealed = .Some(sealed)
+    let meta = std.bytes.of_str(std.json.encode(m))
+    std.sys.Fs.write("${c.root}/$id.json",meta)?
+    let bloom = unpack_filter(mut m)
+    Entry { id, bloom: move bloom, size: ready.size, meta: meta.len(), manifest: .Some(m), sealed }
+}
+
+priv fn install_seal(mut cat: Catalog, move entry: Entry, limit: u64) {
+    let index = cat.entries.len()-cat.pending
+    cat.pending_bytes -= cat.entries[index].size
+    cat.used = cat.used-cat.entries[index].size+entry.size+entry.meta
+    cat.entries[index] = entry
+    trim_index(mut cat,index,limit)
+    cat.pending -= 1
+}
+
+// The tail can still grow until its deadline. Claim at most two immutable
+// WALs, and commit their manifests in order even if the second finishes first.
+priv fn seal_next(db: Engine, mut wait: u64, mut enc: Encoder, jobs: std.sync.Channel<Buffered>,
+                  results: std.sync.Channel<Option<Prepared>>) -> bool
+    needs { std.sys.Fs, std.sys.Clock, Native } fails { std.sys.IoError, Invalid, proto.Error, std.sync.ChannelClosed } {
+    let paired = false
+    let first = {
+        let cat = db.state.recv()?
+        defer restore(db,move cat)
+        evict(db,mut cat,0)?
+        if cat.pending == 0 { return false }
+        let t = std.sys.Clock.now()
+        let open = cat.deadline > t
+        if cat.pending == 1 && open {
+            wait = cat.deadline-t
+            return false
+        }
+        let index = cat.entries.len()-cat.pending
+        let group = take_group(mut cat,index)?
+        if cat.pending > 2 || (cat.pending == 2 && !open) {
+            if cat.entries[index].size <= 1048576 && cat.entries[index+1].size <= 1048576 {
+                let next = take_group(mut cat,index+1)?
+                if jobs.try_send(move next).is_err() { fail Invalid {} }
+                paired = true
+            }
+        }
+        if !open { cat.deadline = 0 }
+        move group
+    }
+    let c = db.config
+    let head = commit_manifest(c,prepare(c,move first,mut enc)?)?
+    let tail: Option<Entry> = if paired && results.recv()? is .Some(next) {
+        .Some(commit_manifest(c,next)?)
+    } else { .None }
+    // Both manifests are durable before reclaiming either WAL. One
+    // directory sync covers the pair, outside the catalog lock.
+    std.sys.Fs.remove("${c.root}/${head.id}.wal")?
+    if tail is .Some(last) { std.sys.Fs.remove("${c.root}/${last.id}.wal")? }
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(c.root))?
+    {
+        let cat = db.state.recv()?
+        defer restore(db,move cat)
+        install_seal(mut cat,move head,c.index_budget)
+        if tail is .Some(last) { install_seal(mut cat,last.clone(),c.index_budget) }
+    }
+    let _ = db.publish.try_send(1)
+    if paired && tail.is_none() { fail Invalid {} }
+    true
+}
+
+// Only the publisher advances the contiguous remote history. Failed uploads
+// retry the same id and leave the local segment ineligible for eviction.
+priv fn remote_head(c: Config) -> u64 needs { Native } fails { Invalid, std.Malformed } {
+    number(std.text.from_utf8_slice(get(c,"HEAD")?)?)?
+}
+
+priv fn publish_next(db: Engine, mut reconcile: bool) -> bool needs { std.sys.Fs, Native, std.sys.Clock } fails { std.sys.IoError, std.sync.ChannelClosed } {
+    let (head,backlog) = {
+        let cat = db.state.recv()?
+        defer restore(db,move cat)
+        (cat.head,cat.last-cat.pending)
+    }
+    if head >= backlog { return false }
+    let c = db.config
+    let id = head
+    // A remote commit can outlive the process or its HTTP response.
+    // Reconcile before retrying so a shorter retry cannot regress HEAD.
+    if reconcile {
+        let current: Option<u64> = try remote_head(c)
+        let .Some(published) = current else {
+            std.sys.Clock.sleep(std.time.Duration { ns: 1000000000 })
+            return true
+        }
+        if published > backlog {
+            {
+                let cat = db.state.recv()?
+                cat.maintenance_errors += 1
+                restore(db,move cat)
+            }
+            std.sys.Clock.sleep(std.time.Duration { ns: 1000000000 })
+            return true
+        }
+        id = std.num.max(head,published)
+        reconcile = false
+    }
+    let confirmed = id
+    let start = std.sys.Clock.now()
+    // Never wait to fill a group. Publish the longest complete prefix
+    // of the existing backlog with one durable marker.
+    while confirmed == head && id < backlog && id-head < 8 {
+        let next = id+1
+        let key = "${c.root}/$next"
+        if !upload(c,"$next.seg",std.sys.Fs.read("$key.seg")?) ||
+           !upload(c,"$next.json",std.sys.Fs.read("$key.json")?) { break }
+        id = next
+        if std.tasks.scope_cancelled() || std.sys.Clock.now()-start >= 100000000 || disk_used(db.disk) >= c.budget-c.budget/16 { break }
+    }
+    if id == head || (confirmed == head && !upload(c,"HEAD","$id")) {
+        if id != head { reconcile = true }
+        std.sys.Clock.sleep(std.time.Duration { ns: 1000000000 })
+        return true
+    }
+    std.sys.Fs.write("${c.root}/published",std.bytes.of_str("$id"))?
+    {
+        let cat = db.state.recv()?
+        defer restore(db,move cat)
+        cat.head = id
+        if c.window == 0 { cat.sweep = 0 }
+        evict(db,mut cat,0)?
+    }
+    true
+}
+
+priv fn failed_worker(db: Engine) {
+    if (try db.state.recv()) is .Ok(cat) {
+        cat.failed = true
+        restore(db,move cat)
+    }
+}
+
+priv fn publisher(db: Engine) needs { std.sys.Fs, Native, std.sys.Clock } {
+    let reconcile = true
+    while !std.tasks.scope_cancelled() {
+        let result: Option<bool> = try publish_next(db,mut reconcile)
+        let .Some(done) = result else { failed_worker(db); return }
+        if !done { let _ = db.publish.recv_timeout(1000000000) }
+    }
+}
+
+priv fn sealer(db: Engine) needs { std.sys.Fs, Native, std.sys.Clock, std.tasks.Tasks } {
+    let jobs = std.sync.Channel.new<Buffered>(1)
+    defer std.sync.Channel.release(move jobs)
+    let results = std.sync.Channel.new<Option<Prepared>>(1)
+    defer std.sync.Channel.release(move results)
+    scope {
+        let helper = fork {
+            let scratch = encoder()
+            while (try jobs.recv()) is .Ok(group) {
+                let ready: Option<Prepared> = try prepare(db.config,move group,mut scratch)
+                if results.send(move ready).is_err() { break }
+            }
+        }
+        defer std.tasks.Task.cancel(move helper)
+        defer std.sync.Channel.close(jobs)
+        let enc = encoder()
+        while !std.tasks.scope_cancelled() {
+            let wait: u64 = 1000000000
+            let result: Option<bool> = try seal_next(db,mut wait,mut enc,jobs,results)
+            let .Some(done) = result else { failed_worker(db); break }
+            if !done { let _ = db.seal.recv_timeout(wait) }
+        }
+    }
+}

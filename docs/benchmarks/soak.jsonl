@@ -1,0 +1,13 @@
+{"seconds": 10.052, "points": 323584, "rss_kib": 24988, "peak_kib": 24988, "pending_bytes": 505419, "ack_p95_ms": 4.4}
+{"seconds": 20.005, "points": 656384, "rss_kib": 41260, "peak_kib": 41260, "pending_bytes": 101391, "ack_p95_ms": 75.806}
+{"seconds": 30.004, "points": 984064, "rss_kib": 41268, "peak_kib": 41268, "pending_bytes": 101391, "ack_p95_ms": 4.844}
+{"seconds": 40.005, "points": 1311744, "rss_kib": 42652, "peak_kib": 45144, "pending_bytes": 102415, "ack_p95_ms": 70.85}
+{"seconds": 50.004, "points": 1639424, "rss_kib": 44000, "peak_kib": 46268, "pending_bytes": 102415, "ack_p95_ms": 76.793}
+{"seconds": 60.004, "points": 1967104, "rss_kib": 44000, "peak_kib": 46268, "pending_bytes": 102415, "ack_p95_ms": 4.844}
+{"seconds": 70.005, "points": 2292736, "rss_kib": 46164, "peak_kib": 46352, "pending_bytes": 102415, "ack_p95_ms": 72.253}
+{"seconds": 80.056, "points": 2569216, "rss_kib": 46916, "peak_kib": 46916, "pending_bytes": 3686940, "ack_p95_ms": 75.368}
+{"seconds": 90.005, "points": 2950144, "rss_kib": 46200, "peak_kib": 47732, "pending_bytes": 102415, "ack_p95_ms": 5.729}
+{"seconds": 100.005, "points": 3249152, "rss_kib": 46204, "peak_kib": 47732, "pending_bytes": 1655024, "ack_p95_ms": 75.39}
+{"seconds": 110.004, "points": 3605504, "rss_kib": 45340, "peak_kib": 47732, "pending_bytes": 103439, "ack_p95_ms": 75.851}
+{"seconds": 120.0, "points": 3932160, "rss_kib": 47300, "peak_kib": 47732, "pending_bytes": 0, "ack_p95_ms": 73.154}
+{"recovered_points": 3932160, "target_points_s": 32768, "achieved_points_s": 32768, "restart_ms": 35.743, "recovered_count_ms": 18.068, "scans": 117, "max_scan_ms": 91.294, "drained_rss_kib": 47300, "sealed_bytes": 31535399, "segments": 3358}

@@ -1,0 +1,423 @@
+namespace golden
+
+// Decode descriptors once per dictionary entry. Cache the last window so
+// repeated points in a series avoid hashing and allocating a group key.
+priv struct Selector {
+    matches: bool = false
+    header_match: bool = false
+    kind: str = ""
+    group: str = "null"
+    window: u64 = std.u64.MAX
+    slot: u64 = 0
+    delta: bool = false
+    identity: u64 = 0
+}
+
+priv fn labels(doc: std.json.Cursor, points: str, q: Query) -> Vec<Filter> fails { std.json.Bad } {
+    let result = Vec.new<Filter>()
+    for prefix in ["", "resource", "scope"] {
+        if !prefix.is_empty() && q.op != "attributes" {
+            let path = "$prefix."
+            let needed = for f in q.filters {
+                if f.key.starts_with(path) { break true }
+            } else { q.group.starts_with(path) }
+            if !needed { continue }
+        }
+        let attrs = if prefix.is_empty() { std.json.Cursor.new(points) } else {
+            let .Some(a) = doc.field(prefix)?.opt_field("attributes")? else { continue }
+            a
+        }
+        while attrs.next_elem()? is .Some(item) {
+            let name = item.field("key")?.as_str()?
+            let key = if prefix.is_empty() { name.clone() } else { "$prefix.$name" }
+            if q.op == "attributes" && q.filters.is_empty() {
+                result.push(Filter { key: move key, value: "" })
+                continue
+            }
+            let needed = for f in q.filters {
+                if f.key == key { break true }
+            } else { q.op == "attributes" || q.group == key }
+            if !needed { continue }
+            let .Some(value) = item.opt_field("value")? else { continue }
+            let .Some(f) = value.next_field()? else { continue }
+            let tag = std.json.key_str(f.key_raw)?
+            let text = if tag == "stringValue" || tag == "intValue" || tag == "bytesValue" { f.value.as_str()? }
+                       else { std.text.from_utf8_slice(f.value.raw()?) ?? "" }
+            result.push(Filter { key: move key, value: move text })
+            if q.op != "attributes" && q.filters.is_empty() { return result }
+        }
+    }
+    result
+}
+
+priv fn selector(s: str, q: Query) -> Selector fails { std.json.Bad } {
+    let doc = std.json.Cursor.new(s)
+    if q.name is .Some(name) {
+        if doc.field("name")?.as_str()? != name { return Selector {} }
+    }
+    let sel = Selector { matches: true }
+    if q.op != "raw" && q.op != "attributes" && q.op != "metrics" {
+        sel.kind = doc.field("type")?.as_str()?
+        if q.op == "rate" || q.percentile > 0 {
+            if q.op == "rate" && (!sel.kind.starts_with("sum.") || !doc.field("monotonic")?.as_bool()?) {
+                sel.kind = ""
+            } else if q.percentile > 0 && sel.kind != "histogram" && sel.kind != "exponentialHistogram" {
+                sel.kind = ""
+            } else {
+                let t = doc.field("temporality")?.as_u64()?
+                sel.delta = t == 1
+                if t != 1 && t != 2 { sel.kind = "" }
+            }
+        }
+    }
+    sel
+}
+
+priv fn select_labels(s: str, points: str, q: Query, mut sel: Selector) fails { std.json.Bad } {
+    // Point-only grouping needs one value. Reuse its encoded string and
+    // stop as soon as the key matches, even on a very wide series.
+    if q.filters.is_empty() && !q.group.is_empty() && !q.group.starts_with("resource.") && !q.group.starts_with("scope.") {
+        let attrs = std.json.Cursor.new(points)
+        while attrs.next_elem()? is .Some(item) {
+            if item.field("key")?.as_str()? != q.group { continue }
+            let .Some(value) = item.opt_field("value")? else { continue }
+            let .Some(field) = value.next_field()? else { continue }
+            let tag = std.json.key_str(field.key_raw)?
+            let raw = std.text.from_utf8_slice(field.value.raw()?) ?? ""
+            sel.group = if tag == "stringValue" || tag == "intValue" || tag == "bytesValue" { move raw }
+                        else { std.json.encode(raw) }
+            return
+        }
+        return
+    }
+    let doc = std.json.Cursor.new(s)
+    if !q.filters.is_empty() || !q.group.is_empty() {
+        let attrs = labels(doc,points,q)?
+        for f in q.filters {
+            let found = for a in attrs {
+                if a.key == f.key && a.value == f.value { break true }
+            } else { false }
+            if !found { sel.matches = false; return }
+        }
+        if !q.group.is_empty() {
+            for a in attrs {
+                if a.key == q.group { sel.group = std.json.encode(a.value); break }
+            }
+        }
+    }
+}
+
+priv struct Cell {
+    fields: str
+    value: f64 = 0.0
+    count: u64 = 0
+    resets: u64 = 0
+    parent: u64 = std.u64.MAX
+    last: u64 = 0
+    bounds: Vec<f64> = []
+    buckets: Vec<f64> = []
+    exp: Option<Distribution> = .None
+}
+
+priv fn slot(mut out: ResultSet, key: str, fields: str, parent: u64) -> u64 {
+    if out.ids.lookup(key) is .Some(i) { return i }
+    let i = out.cells.len()
+    out.bytes += key.len()+fields.len()+320
+    if out.cells.len()+out.rates.len() >= 65536 || out.bytes > 16777216 {
+        out.error = "query state limit exceeded"
+        return 0
+    }
+    out.ids.insert(key.clone(),i)
+    out.cells.push(Cell { fields: fields.clone(), parent })
+    i
+}
+
+priv fn discover(q: Query, s: str, points: str, mut out: ResultSet) fails { std.json.Bad } {
+    let doc = std.json.Cursor.new(s)
+    if q.op == "attributes" {
+        for a in labels(doc,points,q)? {
+            let fields = "\"key\":${std.json.encode(a.key)}"
+            let _ = slot(mut out,fields,fields,std.u64.MAX)
+        }
+    } else {
+        let name = doc.field("name")?.as_str()?
+        let kind = doc.field("type")?.as_str()?
+        let unit = doc.field("unit")?.as_str()?
+        let fields = "\"name\":${std.json.encode(name)},\"type\":${std.json.encode(kind)},\"unit\":${std.json.encode(unit)}"
+        let _ = slot(mut out,fields,fields,std.u64.MAX)
+    }
+}
+
+priv fn add_histogram(payload: str, mut cell: Cell, mut out_bytes: u64) -> bool fails { std.json.Bad, Invalid } {
+    if cell.exp.is_some() { return false }
+    let doc = std.json.Cursor.new(payload)
+    let .Ok(bounds) = try doc.field("explicitBounds") else { return false }
+    let .Ok(counts) = try doc.field("bucketCounts") else { return false }
+    let fresh = cell.buckets.is_empty()
+    let i: u64 = 0
+    while bounds.next_elem()? is .Some(v) {
+        let x = v.as_f64()?
+        if fresh {
+            if i >= 65536 || (i > 0 && x <= cell.bounds[i-1]) { return false }
+            cell.bounds.push(x)
+            out_bytes += 16
+        } else if i >= cell.bounds.len() || cell.bounds[i] != x { return false }
+        i += 1
+    }
+    if i == 0 || i != cell.bounds.len() { return false }
+    i = 0
+    let total: u64 = 0
+    while counts.next_elem()? is .Some(v) {
+        if i > cell.bounds.len() { return false }
+        let n = number(v.as_str()?)?
+        if n > std.u64.MAX-total { return false }
+        total += n
+        if fresh { cell.buckets.push(n.to_f64()) }
+        else { cell.buckets[i] += n.to_f64() }
+        i += 1
+    }
+    i == cell.bounds.len()+1 && total == number(doc.field("count")?.as_str()?)?
+}
+
+priv fn percentile(c: Cell, rank: u64) -> Option<f64> {
+    if c.exp is .Some(d) { return distribution_rank(d,rank) }
+    let total = 0.0
+    for n in c.buckets { total += n }
+    if total == 0.0 { return .None }
+    let target = total*(rank.to_f64()/100.0)
+    let low = if c.bounds[0] < 0.0 { c.bounds[0] } else { 0.0 }
+    for i in 0..c.bounds.len() {
+        let n = c.buckets[i]
+        if n > 0.0 && target <= n { return .Some(low+(c.bounds[i]-low)*(target/n)) }
+        target -= n
+        low = c.bounds[i]
+    }
+    .Some(low)
+}
+
+priv fn aggregate(q: Query, b: Batch, p: Point, s: str, annotation: u64, mut sel: Selector, mut out: ResultSet) fails { std.json.Bad, Invalid } {
+    // Check no-recorded-value before replacing a cumulative snapshot.
+    // Most payloads have no flags, so avoid a fourth JSON traversal.
+    if q.percentile > 0 && (sel.kind == "histogram" || sel.kind == "exponentialHistogram") {
+        if p.value >= b.payloads.len() { fail Invalid {} }
+        let data = b.payloads[p.value]
+        if std.bytes.find(data,0,data.len(),"\"flags\":") < data.len() {
+            if std.json.Cursor.new(data).opt_field("flags")? is .Some(f) {
+                if (f.as_u64()? & 1) != 0 { return }
+            }
+        }
+    }
+    let window = if q.step == 0 { 0 } else { p.time-p.time%q.step }
+    if sel.window != window {
+        sel.window = window
+        if q.op == "attributes" {
+            discover(q,b.headers[b.header_ids[p.series]],s,mut out)?
+            return
+        }
+        if sel.kind.is_empty() || (structured(sel.kind) && q.percentile == 0) {
+            out.error = "incompatible metric type or temporality"
+            return
+        }
+        let fields = ""
+        if q.step > 0 { fields.push("\"time\":$window,") }
+        if !q.group.is_empty() { fields.push("\"group\":${sel.group},") }
+        sel.slot = slot(mut out,fields,fields,std.u64.MAX)
+        if !out.error.is_empty() { return }
+        if q.op == "rate" {
+            // Each series has one running counter, even across window boundaries.
+            let parent = sel.slot
+            if out.rate_ids[sel.identity].lookup(s) is .Some(id) {
+                sel.slot = id
+                if out.rates[id].parent != parent {
+                    flush_rate(mut out.cells,mut out.rates[id])
+                    out.rates[id].parent = parent
+                }
+            } else {
+                out.bytes += s.len()+160
+                if out.cells.len()+out.rates.len() >= 65536 || out.bytes > 16777216 {
+                    out.error = "query state limit exceeded"
+                    return
+                }
+                sel.slot = out.rates.len()
+                out.rate_ids[sel.identity].insert(s.clone(),sel.slot)
+                out.rates.push(Rate { parent })
+            }
+        } else if q.percentile > 0 && !sel.delta {
+            sel.slot = slot(mut out,"@${sel.slot}:${sel.identity}:$s","",sel.slot)
+            if !out.error.is_empty() { return }
+        }
+    }
+    if q.op == "attributes" { return }
+    let i = sel.slot
+    if q.percentile > 0 {
+        let time = p.time
+        if annotation != std.u64.MAX && b.annotations[annotation].summary is .Some(r) {
+            time = r.last
+            out.count += r.count-1
+        }
+        if !sel.delta {
+            if time <= out.cells[i].last { return }
+            out.cells[i].last = time
+            if out.cells[i].exp is .Some(d) { out.bytes -= d.keys.len()*80; out.cells[i].exp = .None }
+            out.bytes -= out.cells[i].bounds.len()*16
+            out.cells[i].bounds.truncate(0)
+            out.cells[i].buckets.truncate(0)
+        }
+        let ok = if sel.kind == "exponentialHistogram" { add_distribution(b.payloads[p.value],mut out.cells[i],mut out.bytes)? }
+                 else { add_histogram(b.payloads[p.value],mut out.cells[i],mut out.bytes)? }
+        if !ok {
+            out.error = "incompatible histogram buckets"
+        }
+        if out.bytes > 16777216 { out.error = "query state limit exceeded" }
+        return
+    }
+    if annotation != std.u64.MAX && b.annotations[annotation].summary is .Some(r) {
+        if q.op == "rate" {
+            let last = p
+            last.time = r.last
+            let integer = sel.kind.ends_with(".int")
+            if sel.delta {
+                if !counter(mut out.rates[i],last,r.sum,true,integer) { out.error = "invalid delta interval" }
+            } else {
+                let .Some(bits) = r.final_bits else { fail Invalid {} }
+                last.value = bits
+                if !counter(mut out.rates[i],p,r.min,false,integer) || !counter(mut out.rates[i],last,r.max,false,integer) {
+                    out.error = "invalid counter interval"
+                }
+            }
+            out.count += r.count-1
+            return
+        }
+        let first = out.cells[i].count == 0
+        if q.op == "min" {
+            if first || r.min < out.cells[i].value { out.cells[i].value = r.min }
+        } else if q.op == "max" {
+            if first || r.max > out.cells[i].value { out.cells[i].value = r.max }
+        } else { out.cells[i].value += r.sum }
+        out.cells[i].count += r.count
+        out.count += r.count-1
+        return
+    }
+    let x = if sel.kind.ends_with(".int") { p.value.cast_signed().to_f64() } else { std.f64.from_bits(p.value) }
+    if !x.is_finite() { out.error = "non-finite numeric sample"; return }
+    if q.op == "rate" {
+        if !counter(mut out.rates[i],p,x,sel.delta,sel.kind.ends_with(".int")) { out.error = "invalid or unordered counter samples" }
+    } else {
+        let current = out.cells[i].value
+        let first = out.cells[i].count == 0
+        if q.op == "min" {
+            if first || x < current { out.cells[i].value = x }
+        } else if q.op == "max" {
+            if first || x > current { out.cells[i].value = x }
+        } else { out.cells[i].value += x }
+        out.cells[i].count += 1
+    }
+}
+
+@derive(Copy) priv struct Rate {
+    parent: u64
+    last: u64 = 0
+    start: u64 = 0
+    previous: u64 = 0
+    elapsed: f64 = 0.0
+    value: f64 = 0.0
+    resets: u64 = 0
+}
+
+priv fn counter(mut cell: Rate, p: Point, x: f64, delta: bool, integer: bool) -> bool {
+    if x < 0.0 || p.time <= cell.last || p.start > p.time { return false }
+    if delta {
+        if p.start == 0 || p.start >= p.time || p.start < cell.last { return false }
+        cell.elapsed += (p.time-p.start).to_f64()
+        cell.value += x
+    } else if cell.last > 0 {
+        // Subtract integer counters before conversion to preserve small
+        // increments even after a long-lived counter exceeds 2^53.
+        let previous = std.f64.from_bits(cell.previous)
+        let dropped = if integer { p.value < cell.previous } else { x < previous }
+        if p.start != cell.start || dropped {
+            cell.resets += 1
+            cell.value += x
+        } else if integer { cell.value += (p.value-cell.previous).to_f64() }
+        else { cell.value += x-previous }
+        cell.elapsed += (p.time-cell.last).to_f64()
+    }
+    cell.last = p.time
+    cell.previous = p.value
+    cell.start = p.start
+    true
+}
+
+priv fn flush_rate(mut cells: Vec<Cell>, mut state: Rate) {
+    let dt = state.elapsed
+    if dt == 0.0 { return }
+    let parent = state.parent
+    let rate = state.value*1000000000.0/dt
+    let resets = state.resets
+    cells[parent].value += rate
+    cells[parent].resets += resets
+    cells[parent].count += 1
+    state.value = 0.0
+    state.elapsed = 0.0
+    state.resets = 0
+}
+
+// Combine rates after detecting resets per series. For cumulative histograms
+// only the newest snapshot in each window contributes to its group.
+priv fn finish(q: Query, mut out: ResultSet) -> bool {
+    for state in mut out.rates { flush_rate(mut out.cells,mut state) }
+    for i in 0..out.cells.len() {
+        let parent = out.cells[i].parent
+        if parent == std.u64.MAX { continue }
+        if std.mem.replace(mut out.cells[i].exp,.None) is .Some(d) {
+            if !out.cells[parent].buckets.is_empty() { out.error = "mixed histogram types"; return false }
+            if d.keys.is_empty() { continue }
+            if out.cells[parent].exp.is_none() {
+                out.cells[parent].exp = .Some(move d)
+                continue
+            }
+            out.bytes -= d.keys.len()*80
+            let .Some(merged) = std.mem.replace(mut out.cells[parent].exp,.None) else { return false }
+            if merged.threshold != d.threshold || !lower(mut merged,d.scale,mut out.bytes) { out.error = "incompatible histogram scales"; return false }
+            for key in d.keys {
+                if !bin(mut merged,lower_key(key,(d.scale-merged.scale).to_u64()),d.counts.lookup(key) ?? 0,mut out.bytes) { out.error = "histogram limit exceeded"; return false }
+            }
+            out.cells[parent].exp = .Some(move merged)
+            continue
+        }
+        if out.cells[parent].exp.is_some() { out.error = "mixed histogram types"; return false }
+        if out.cells[parent].buckets.is_empty() {
+            let bounds = std.mem.replace(mut out.cells[i].bounds,[])
+            let buckets = std.mem.replace(mut out.cells[i].buckets,[])
+            out.cells[parent].bounds = move bounds
+            out.cells[parent].buckets = move buckets
+        } else {
+            if out.cells[parent].bounds != out.cells[i].bounds { out.error = "incompatible histogram buckets"; return false }
+            for j in 0..out.cells[i].buckets.len() {
+                let n = out.cells[i].buckets[j]
+                out.cells[parent].buckets[j] += n
+            }
+        }
+    }
+    let response_bytes: u64 = 0
+    for c in out.cells {
+        if c.parent != std.u64.MAX { continue }
+        if out.rows.len() >= q.limit { return true }
+        let fields = c.fields
+        let row = if q.op == "rate" {
+            let value = if c.count == 0 { "null" } else { decimal(c.value) }
+            "{$fields\"value\":$value,\"resets\":${c.resets}}"
+        } else if q.percentile > 0 {
+            let value = if percentile(c,q.percentile) is .Some(v) { decimal(v) } else { "null" }
+            "{$fields\"value\":$value}"
+        } else if q.op == "metrics" || q.op == "attributes" { "{$fields}" }
+        else {
+            let value = if q.op == "avg" { c.value/c.count.to_f64() } else { c.value }
+            "{$fields\"value\":${decimal(value)}}"
+        }
+        response_bytes += row.len()
+        if response_bytes > 8388608 { out.error = "response exceeds 8 MiB"; return false }
+        out.rows.push(move row)
+    }
+    false
+}

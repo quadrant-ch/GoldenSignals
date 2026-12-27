@@ -1,0 +1,345 @@
+namespace golden
+
+@repr(C) @derive(Copy)
+priv struct Buffer { data: u64, len: u64 }
+
+shareable extern service Native {
+    fn init() -> i32 = "gs_init"
+    fn cpu() -> f64 = "gs_cpu"
+    fn take(buffer: Buffer, mut dest: [u8]) = "gs_take"
+    fn request(url: [u8], op: i32, body: [u8], timeout_ms: u64) -> Buffer = "gs_request"
+    fn read_range(url: [u8], first: u64, last: u64, timeout_ms: u64) -> Buffer = "gs_range"
+    fn query(url: [u8], body: [u8], token: [u8]) -> Buffer = "gs_query"
+    fn parquet() -> i32 = "gs_has_parquet"
+    fn encode(rows: [Point], meta: [u8]) -> Buffer = "gs_parquet_write"
+    fn decode(data: [u8], mut rows: [Point]) -> Buffer = "gs_parquet_read"
+}
+
+priv fn consume(buf: Buffer) -> Vec<u8> needs { Native } fails { Invalid } {
+    if buf.len > 268435456 || (buf.len > 0 && buf.data == 0) { fail Invalid {} }
+    let out = Vec.filled<u8>(buf.len, 0)
+    Native.take(buf, mut out.view_of_mut())
+    out
+}
+
+// One workspace per sealer. Frames remain independent, including the
+// dictionary and payload frames written back to back in a log or span segment.
+priv struct Encoder {
+    scratch: std.compress.zstd.CompressScratch
+    dict: std.bytes.Bytes
+    raw: Vec<u8> = []
+    output: Vec<u8> = []
+}
+
+priv fn encoder() -> Encoder {
+    Encoder { scratch: std.compress.zstd.CompressScratch.new(), dict: std.bytes.Bytes.new() }
+}
+
+priv fn frame_into(src: [u8], mut scratch: std.compress.zstd.CompressScratch, mut out: Vec<u8>) fails { Invalid } {
+    if src.len() > 134217728 { fail Invalid {} }
+    let _ = std.compress.zstd.compress_with_scratch_into(src,mut scratch,mut out)
+}
+
+priv fn expand(src: [u8]) -> Vec<u8> fails { Invalid } {
+    let .Ok(data) = try std.compress.zstd.decompress(src,134217728) else { fail Invalid {} }
+    data
+}
+
+priv fn put_text(mut buf: std.bytes.Bytes, s: str) {
+    buf.push_u32_le(s.len().to_u32())
+    buf.push_str(s)
+}
+
+priv fn dictionary(b: Batch, records_layout: bool, mut buf: std.bytes.Bytes) -> u64 {
+    let size: u64 = 16+b.span_ids.len()
+    for h in b.headers { size += h.len()+4 }
+    for s in b.series { size += s.len()+8 }
+    for h in b.payloads { size += h.len()+4 }
+    buf.clear()
+    buf.reserve(size)
+    buf.push_str(if !b.dictionaries.is_empty() { "GP01" } else if !b.span_keys.is_empty() { "GT01" } else if records_layout { "GL01" } else if b.annotations.is_empty() { "GD02" } else { "GD03" })
+    buf.push_u32_le(b.headers.len().to_u32())
+    buf.push_u32_le(b.series.len().to_u32())
+    buf.push_u32_le(b.payloads.len().to_u32())
+    for h in b.headers { put_text(mut buf,h) }
+    for id in b.header_ids { buf.push_u32_le(id.to_u32()) }
+    // Keep small dictionaries in a single frame. Larger dictionaries let
+    // named counts and discovery skip the attribute and histogram frame.
+    let split = buf.view_of().len()
+    for s in b.series { put_text(mut buf,s) }
+    // Log and span attribute counts need the series dictionary but no record bodies.
+    if records_layout { split = buf.view_of().len() }
+    if !b.dictionaries.is_empty() {
+        buf.push_u32_le(b.dictionaries.len().to_u32())
+        for d in b.dictionaries { put_text(mut buf,d) }
+        for id in b.dictionary_ids { buf.push_u32_le(id.to_u32()) }
+    }
+    buf.push_bytes(b.span_ids)
+    for h in b.payloads { put_text(mut buf,h) }
+    if !b.annotations.is_empty() { buf.push_str(std.json.encode(b.annotations)) }
+    if !records_layout && buf.view_of().len()-split < 65536 { buf.view_of().len() } else { split }
+}
+
+priv fn read_size(data: [u8], mut at: u64) -> u64 fails { Invalid } {
+    if data.len()-at < 4 { fail Invalid {} }
+    let n = std.bytes.load_u32_le(data,at).to_u64()
+    at += 4
+    n
+}
+
+priv fn read_text(data: [u8], mut at: u64) -> str fails { Invalid, std.Malformed } {
+    let n = read_size(data,mut at)?
+    if n > data.len()-at { fail Invalid {} }
+    at += n
+    std.text.from_utf8_slice(data[at-n..at])?
+}
+
+priv enum Projection { Times, Headers, Full, Labels, Attribute(str,bool), Trace(str), Span(Vec<u8>,bool), Named(str) }
+
+priv fn read_values(data: [u8], series: u64, hist: u64, annotated: bool, projection: Projection, mut b: Batch)
+    fails { Invalid, std.Malformed, std.json.Bad } {
+    // A missing point value can rule out a whole dictionary before any
+    // strings are copied. Escapes require checking decoded values.
+    if projection is .Attribute(value,_) &&
+       std.bytes.find(data,0,data.len(),value) == data.len() &&
+       std.bytes.find(data,0,data.len(),b"\\") == data.len() {
+        b.rows.truncate(0)
+        return
+    }
+    let at: u64 = 0
+    let include = Vec.with_capacity<bool>(b.headers.len())
+    if projection is .Named(name) {
+        for h in b.headers { include.push(std.json.Cursor.new(h).field("name")?.as_str()? == name) }
+    }
+    b.series = Vec.with_capacity<str>(series)
+    for i in 0..series {
+        if include.is_empty() || include[b.header_ids[i]] { b.series.push(read_text(data,mut at)?) }
+        else {
+            let n = read_size(data,mut at)?
+            if n > data.len()-at { fail Invalid {} }
+            at += n
+            b.series.push("")
+        }
+    }
+    for i in 0..hist { b.payloads.push(read_text(data,mut at)?) }
+    if annotated {
+        b.annotations = std.json.decode_bytes<Vec<Annotation>>(data[at..])?
+    } else if at != data.len() { fail Invalid {} }
+}
+
+priv fn read_dictionary(meta: [u8], projection: Projection, mut b: Batch) fails { Invalid, std.Malformed, std.json.Bad } {
+    let .Ok((_,len)) = try std.compress.zstd.scan_frame(meta) else { fail Invalid {} }
+    if len > meta.len() { fail Invalid {} }
+    let data = expand(meta[..len])?
+    let spans = data.len() >= 16 && word_prefix(data) == "GT01"
+    let profiles = data.len() >= 16 && word_prefix(data) == "GP01"
+    let records_layout = profiles || spans || (data.len() >= 16 && word_prefix(data) == "GL01")
+    let annotated = data.len() >= 16 && word_prefix(data) == "GD03"
+    if data.len() >= 16 && (records_layout || annotated || word_prefix(data) == "GD02") {
+        let at: u64 = 4
+        let headers = read_size(data,mut at)?
+        let series = read_size(data,mut at)?
+        let hist = read_size(data,mut at)?
+        if headers > b.rows.len() || series > b.rows.len() || hist > b.rows.len() { fail Invalid {} }
+        for i in 0..headers { b.headers.push(read_text(data,mut at)?) }
+        for i in 0..series {
+            let id = read_size(data,mut at)?
+            if id >= headers { fail Invalid {} }
+            b.header_ids.push(id)
+        }
+        if records_layout {
+            if hist != b.rows.len() || len == meta.len() { fail Invalid {} }
+            read_values(data[at..],series,0,false,projection,mut b)?
+            if b.rows.is_empty() || projection is .Labels { return }
+            if projection is .Attribute(_,labels_only) && labels_only { return }
+            let offset = len
+            if spans {
+                read_span_columns(meta,mut offset,hist,true,true,mut b)?
+                if projection is .Span(id,count_only) {
+                    if count_only { return }
+                    if !id.is_empty() && std.bytes.find(b.span_keys,0,b.span_keys.len(),id) == b.span_keys.len() { b.rows.truncate(0); return }
+                }
+            }
+            let records = expand(meta[offset..])?
+            // A trace miss avoids allocating every individual record.
+            // A hit still requires exact field matching in record_matches.
+            if projection is .Trace(id) && std.bytes.find(records,0,records.len(),id) == records.len() {
+                b.rows.truncate(0)
+                return
+            }
+            let pos: u64 = 0
+            if profiles {
+                let n = read_size(records,mut pos)?
+                if n == 0 || n > hist { fail Invalid {} }
+                for i in 0..n { b.dictionaries.push(read_text(records,mut pos)?) }
+                for i in 0..headers {
+                    let id = read_size(records,mut pos)?
+                    if id >= n { fail Invalid {} }
+                    b.dictionary_ids.push(id)
+                }
+            }
+            if spans {
+                pos = hist*16
+                if pos > records.len() { fail Invalid {} }
+                let ids = std.bytes.Bytes.with_capacity(pos)
+                ids.push_bytes(records[..pos])
+                b.span_ids = ids.into_vec()
+            }
+            b.payloads = Vec.with_capacity<str>(hist)
+            for i in 0..hist {
+                // Keep payload positions stable without constructing strings
+                // for unrelated records in the same compressed frame.
+                let n = read_size(records,mut pos)?
+                if n > records.len()-pos { fail Invalid {} }
+                let skip = match projection {
+                    .Span(id,_) if spans && !id.is_empty() => b.span_keys[i*16..i*16+16] != id,
+                    .Trace(id) => std.bytes.find(records,pos,pos+n,id) == pos+n,
+                    _ => false
+                }
+                if skip { b.payloads.push("") }
+                else { b.payloads.push(std.text.from_utf8_slice(records[pos..pos+n])?) }
+                pos += n
+            }
+            if pos != records.len() { fail Invalid {} }
+            return
+        }
+        if projection is .Headers { return }
+        if len == meta.len() { read_values(data[at..],series,hist,annotated,projection,mut b)? }
+        else {
+            if at != data.len() { fail Invalid {} }
+            read_values(expand(meta[len..])?,series,hist,annotated,projection,mut b)?
+        }
+        return
+    }
+    // Original descriptors always ended with the point attribute array.
+    let root = std.json.Cursor.new(data)
+    let .Some(series) = root.next_elem()? else { fail Invalid {} }
+    let .Some(histograms) = root.next_elem()? else { fail Invalid {} }
+    while series.next_elem()? is .Some(item) {
+        let raw = item.raw()?
+        let attrs = item.field("attributes")?.raw()?
+        let suffix = ",\"attributes\":"
+        if raw.len() < attrs.len()+suffix.len()+2 { fail Invalid {} }
+        let head = std.text.from_utf8_slice(raw[..raw.len()-attrs.len()-1])?
+        if !head.ends_with(suffix) { fail Invalid {} }
+        b.header_ids.push(b.headers.len())
+        b.headers.push("${head[..head.len()-suffix.len()]}}")
+        b.series.push(std.text.from_utf8_slice(attrs)?)
+    }
+    b.payloads = entries(histograms)?
+}
+
+priv fn encode_segment(b: Batch, format: u64, records_layout: bool, mut enc: Encoder) needs { Native } fails { Invalid } {
+    enc.output.clear()
+    if format == 0 { enc.output.resize_u8(8,0) }
+    let split = dictionary(b,records_layout,mut enc.dict)
+    let data = enc.dict.view_of()
+    frame_into(data[..split],mut enc.scratch,mut enc.output)?
+    if !b.span_keys.is_empty() {
+        frame_into(b.span_codes,mut enc.scratch,mut enc.output)?
+        frame_into(b.span_keys,mut enc.scratch,mut enc.output)?
+    }
+    if split < data.len() { frame_into(data[split..],mut enc.scratch,mut enc.output)? }
+    if format == 1 {
+        let result = consume(Native.encode(b.rows,enc.output))?
+        if result.is_empty() { fail Invalid {} }
+        enc.output = move result
+        return
+    }
+    let len = enc.output.len()-8
+    for i in 0..4 {
+        enc.output[i] = if b.span_keys.is_empty() { b"GS02"[i] } else { b"GT01"[i] }
+        enc.output[i+4] = ((len >> (8*i)) & 255).to_u8()
+    }
+    enc.raw.resize_u8(b.rows.len()*32,0)
+    if pack(b.rows,mut enc.raw.view_of_mut()) == 0 { fail Invalid {} }
+    frame_into(enc.raw,mut enc.scratch,mut enc.output)?
+}
+
+priv fn store(b: Batch, format: u64, records_layout: bool = false) -> Vec<u8> needs { Native } fails { Invalid } {
+    let enc = encoder()
+    encode_segment(b,format,records_layout,mut enc)?
+    move enc.output
+}
+
+priv fn entries(move cursor: std.json.Cursor) -> Vec<str> fails { std.json.Bad, std.Malformed } {
+    let out = Vec.new<str>()
+    while cursor.next_elem()? is .Some(c) {
+        out.push(std.text.from_utf8_slice(c.raw()?)?)
+    }
+    out
+}
+
+priv fn load(data: [u8], m: Manifest) -> Batch needs { Native } fails { Invalid, std.json.Bad, std.Malformed } {
+    decode_segment(data,m,.Full)?
+}
+
+// A time-only count needs point timestamps, never the series dictionary.
+priv fn decode_segment(data: [u8], m: Manifest, projection: Projection) -> Batch
+    needs { Native } fails { Invalid, std.json.Bad, std.Malformed } {
+    if m.count == 0 || m.count > 4194304 { fail Invalid {} }
+    let rows = Vec.filled<Point>(m.count, Point { series: 0, time: 0, value: 0 })
+    let b = Batch {}
+    if m.format == 1 {
+        let meta = consume(Native.decode(data,mut rows.view_of_mut()))?
+        if meta.is_empty() { fail Invalid {} }
+        if projection is .Times { return Batch { rows } }
+        b.rows = move rows
+        read_dictionary(meta,projection,mut b)?
+    } else {
+        if data.len() < 5 { fail Invalid {} }
+        let version = word_prefix(data)
+        let at: u64 = 4
+        let len = if version == "GS02" || version == "GT01" { read_size(data,mut at)? }
+                  else if version == "GS01" {
+                      let .Ok((_,n)) = try std.compress.zstd.scan_frame(data[4..]) else { fail Invalid {} }
+                      n
+                  } else { fail Invalid {} }
+        if len >= data.len()-at { fail Invalid {} }
+        let raw = expand(data[at+len..])?
+        if unpack(raw,mut rows.view_of_mut()) != m.count { fail Invalid {} }
+        if projection is .Times { return Batch { rows } }
+        b.rows = move rows
+        read_dictionary(data[at..at+len],projection,mut b)?
+    }
+    b
+}
+
+priv fn word_prefix(data: [u8]) -> str { std.text.from_utf8_slice(data[..4]) ?? "" }
+
+// Each GT01 column has one entry per payload. A status-only count never
+// needs the trace IDs. A trace-only miss never needs the status column.
+priv fn read_span_columns(meta: [u8], mut at: u64, count: u64, codes: bool, ids: bool, mut b: Batch) fails { Invalid } {
+    let .Ok((_,n)) = try std.compress.zstd.scan_frame(meta[at..]) else { fail Invalid {} }
+    if n >= meta.len()-at { fail Invalid {} }
+    if codes {
+        b.span_codes = expand(meta[at..at+n])?
+        if b.span_codes.len() != count { fail Invalid {} }
+    }
+    at += n
+    let .Ok((_,size)) = try std.compress.zstd.scan_frame(meta[at..]) else { fail Invalid {} }
+    if size >= meta.len()-at { fail Invalid {} }
+    if ids {
+        b.span_keys = expand(meta[at..at+size])?
+        if b.span_keys.len() != count*16 { fail Invalid {} }
+    }
+    at += size
+}
+
+priv fn span_key_count(data: [u8], count: u64, q: Query, stop_on_hit: bool) -> u64 fails { Invalid } {
+    let at: u64 = 4
+    let len = read_size(data,mut at)?
+    if len >= data.len()-at || count == 0 || count > 4194304 { fail Invalid {} }
+    let meta = data[at..at+len]
+    let .Ok((_,first)) = try std.compress.zstd.scan_frame(meta) else { fail Invalid {} }
+    if first >= meta.len() { fail Invalid {} }
+    let b = Batch {}
+    read_span_columns(meta,mut first,count,q.status_code.is_some(),!q.trace_bytes.is_empty(),mut b)?
+    let hits: u64 = 0
+    for i in 0..count {
+        if !span_matches(b,i,q,true) { continue }
+        if stop_on_hit { return 1 }
+        hits += 1
+    }
+    hits
+}

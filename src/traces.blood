@@ -1,0 +1,114 @@
+namespace golden
+
+priv fn valid_id(bytes: [u8], size: u64) -> bool {
+    if bytes.len() != size { return false }
+    for v in bytes { if v != 0 { return true } }
+    false
+}
+
+priv fn span_record(mut keys: std.bytes.Bytes, mut codes: Vec<u8>, mut ids: std.bytes.Bytes, s: opentelemetry.proto.trace.v1.Span) -> str fails { Invalid } {
+    if !valid_id(s.trace_id,16) || !valid_id(s.span_id,8) ||
+       (!s.parent_span_id.is_empty() && !valid_id(s.parent_span_id,8)) { fail Invalid {} }
+    let kind = s.kind.to_i32()
+    if kind < 0 || kind > 5 { fail Invalid {} }
+    let code = if s.status is .Some(status) { status.code.to_i32() } else { 0 }
+    if code < 0 || code > 2 { fail Invalid {} }
+    // The low two bits are the status code. A zero parent marks a root.
+    keys.push_bytes(s.trace_id)
+    codes.push((kind*4+code).to_u8())
+    ids.push_bytes(s.span_id)
+    if s.parent_span_id.is_empty() { ids.push_u64_le(0) } else { ids.push_bytes(s.parent_span_id) }
+    if s.trace_state.is_empty() && s.flags == 0 && s.status.is_none() &&
+       s.dropped_attributes_count == 0 && s.dropped_events_count == 0 &&
+       s.dropped_links_count == 0 && s.events.is_empty() && s.links.is_empty() { return "" }
+    let out = std.bytes.Bytes.new()
+    if !s.trace_state.is_empty() { out.push_str(",\"traceState\":"); std.json.push_str(mut out,s.trace_state) }
+    if s.flags != 0 { out.push_str(",\"flags\":${s.flags}") }
+    if s.status is .Some(status) {
+        out.push_str(",\"status\":{\"code\":$code,\"message\":")
+        std.json.push_str(mut out,status.message)
+        out.push_str("}")
+    } else { out.push_str(",\"status\":{\"code\":0}") }
+    if s.dropped_attributes_count != 0 { out.push_str(",\"droppedAttributesCount\":${s.dropped_attributes_count}") }
+    if s.dropped_events_count != 0 { out.push_str(",\"droppedEventsCount\":${s.dropped_events_count}") }
+    if s.dropped_links_count != 0 { out.push_str(",\"droppedLinksCount\":${s.dropped_links_count}") }
+    out.push_str(",\"events\":[")
+    for i in 0..s.events.len() {
+        let e = s.events[i]
+        if i != 0 { out.push_str(",") }
+        out.push_str("{\"timeUnixNano\":\"${e.time_unix_nano}\",\"name\":")
+        std.json.push_str(mut out,e.name)
+        if e.dropped_attributes_count != 0 { out.push_str(",\"droppedAttributesCount\":${e.dropped_attributes_count}") }
+        out.push_str(",\"attributes\":")
+        push_attributes(mut out,e.attributes)
+        out.push_str("}")
+    }
+    out.push_str("],\"links\":[")
+    for i in 0..s.links.len() {
+        let link = s.links[i]
+        if !valid_id(link.trace_id,16) || !valid_id(link.span_id,8) { fail Invalid {} }
+        if i != 0 { out.push_str(",") }
+        out.push_str("{\"traceId\":\"${hex_id(link.trace_id)}\",\"spanId\":\"${hex_id(link.span_id)}\"")
+        if !link.trace_state.is_empty() { out.push_str(",\"traceState\":"); std.json.push_str(mut out,link.trace_state) }
+        if link.flags != 0 { out.push_str(",\"flags\":${link.flags}") }
+        if link.dropped_attributes_count != 0 { out.push_str(",\"droppedAttributesCount\":${link.dropped_attributes_count}") }
+        out.push_str(",\"attributes\":")
+        push_attributes(mut out,link.attributes)
+        out.push_str("}")
+    }
+    out.push_str("]}")
+    let .Ok(record) = try out.into_str() else { fail Invalid {} }
+    move record
+}
+
+priv fn parse_traces(body: [u8]) -> Batch fails { Invalid, proto.Error } {
+    let req = opentelemetry.proto.collector.trace.v1.ExportTraceServiceRequest.decode(body,proto.Options {})?
+    let b = Batch {}
+    let keys = std.bytes.Bytes.new()
+    let span_ids = std.bytes.Bytes.new()
+    for resource in req.resource_spans {
+        let r = resource_json(resource.resource)?
+        for spans in resource.scope_spans {
+            let context = context_json(r,spans.r#scope,resource.schema_url,spans.schema_url)?
+            let ids = Map.new<u64,u64>()
+            let names = Map.new<str,u64>()
+            for s in spans.spans {
+                let start = s.start_time_unix_nano
+                if start == 0 || s.end_time_unix_nano < start { fail Invalid {} }
+                let h = names.lookup(s.name) ?? b.headers.len()
+                if h == b.headers.len() {
+                    names.insert(s.name.clone(),h)
+                    b.headers.push("$context,\"type\":\"span\",\"name\":${std.json.encode(s.name)}}")
+                }
+                // The numeric columns allow time and duration scans without loading events or links.
+                add(mut b,mut ids,"","span",attributes(s.attributes)?,start,s.end_time_unix_nano-start,b.payloads.len(),.Some(h))?
+                b.weight += 33
+                let extra = span_record(mut keys,mut b.span_codes,mut span_ids,s)?
+                payload(mut b,move extra)?
+            }
+        }
+    }
+    b.span_keys = keys.into_vec()
+    b.span_ids = span_ids.into_vec()
+    b
+}
+
+priv fn push_span(mut row: str, b: Batch, p: Point) fails { Invalid } {
+    let i = p.value*16
+    if p.value >= b.span_codes.len() || i+16 > b.span_keys.len() || i+16 > b.span_ids.len() || p.start > std.u64.MAX-p.time { fail Invalid {} }
+    let kind = b.span_codes[p.value].to_u64()/4
+    row.push(",\"time\":${p.time},\"duration_ns\":${p.start},\"traceId\":\"${hex_id(b.span_keys[i..i+16])}\"")
+    row.push(",\"spanId\":\"${hex_id(b.span_ids[i..i+8])}\",\"kind\":$kind")
+    if word(b.span_ids,i+8) != 0 { row.push(",\"parentSpanId\":\"${hex_id(b.span_ids[i+8..i+16])}\"") }
+    row.push(",\"startTimeUnixNano\":\"${p.time}\",\"endTimeUnixNano\":\"${p.time+p.start}\"")
+    let extra = b.payloads[p.value]
+    if extra.is_empty() { row.push(",\"status\":{\"code\":0},\"events\":[],\"links\":[]}") }
+    else { row.push(extra) }
+}
+
+priv fn span_matches(b: Batch, index: u64, q: Query, keys_only: bool = false) -> bool {
+    let k = index*16
+    if q.status_code is .Some(code) && b.span_codes[index].to_u64()%4 != code { return false }
+    if !keys_only && !q.span_bytes.is_empty() && (k+8 > b.span_ids.len() || b.span_ids[k..k+8] != q.span_bytes) { return false }
+    q.trace_bytes.is_empty() || b.span_keys[k..k+16] == q.trace_bytes
+}

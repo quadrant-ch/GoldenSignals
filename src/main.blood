@@ -1,0 +1,448 @@
+namespace golden
+
+priv fn peak_kib() -> u64 needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("/proc/self/status") ?? ""
+    for line in text.lines() {
+        if line.starts_with("VmHWM:") {
+            let parts = line[6..].trim().split(" ")
+            return number(parts[0]) ?? 0
+        }
+    }
+    0
+}
+
+priv fn json(code: u16, move body: str) -> http.Response {
+    http.Response.text(code,move body).with_content_type("application/json")
+}
+
+priv fn export_error(as_json: bool, status: u16) -> http.Response {
+    if status == 503 {
+        let reply = if as_json { json(503,"{\"code\":14}") }
+                    else { http.Response.bytes(503,[8,14]).with_content_type("application/x-protobuf") }
+        return reply.with_header("Retry-After","1")
+    }
+    if as_json { json(400,"{\"code\":3}") }
+    else { http.Response.bytes(400,[8,3]).with_content_type("application/x-protobuf") }
+}
+
+// The WAL writer takes ownership of decoded buffers. Only an uncompressed
+// binary body borrows the HTTP receive buffer and needs a copy.
+priv fn receive_export(db: Engine, input: [u8], gzip: bool, as_json: bool, start: u64) -> http.Response needs { std.sys.Clock } {
+    let data = Vec.new<u8>()
+    if gzip {
+        let .Ok(decoded) = try std.compress.gzip.decompress(input,4194304) else { return export_error(as_json,400) }
+        data = move decoded
+    }
+    if as_json {
+        let encoded: Option<Vec<u8>> = try json_export(if gzip { data.view_of() } else { input },db.config.signal)
+        let .Some(body) = encoded else { return export_error(true,400) }
+        if body.len() > 4194304 { return export_error(true,400) }
+        data = move body
+    }
+    let owned = gzip || as_json
+    let batch: Option<Batch> = try parse_export(if owned { data.view_of() } else { input },db.config.signal,!db.config.remote.is_empty())
+    let .Some(b) = batch else { return export_error(as_json,400) }
+    if !b.rows.is_empty() {
+        let now = std.sys.Clock.now()
+        let ok = if owned { enqueue(db,move data,move b,now-start,now) }
+                 else { append(db,input,move b,now-start) }
+        if !ok { return export_error(as_json,503) }
+    }
+    if as_json { json(200,"{}") } else { http.Response.bytes(200,[]).with_content_type("application/x-protobuf") }
+}
+
+priv fn handle_request(stores: Stores, req: http.WireRequest, rx: [u8]) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock, Native } {
+    let db = stores.metrics
+    let offset = req.head.target.off.to_u64()
+    let path = std.text.from_utf8_slice(rx[offset..offset+req.head.path_len.to_u64()]) ?? ""
+    let start = req.body.off.to_u64()
+    let body = rx[start..start+req.body.len.to_u64()]
+    if path == "/healthz" { return json(200,"{}") }
+    if path == "/readyz" {
+        return json(if ready(db) && ready(stores.logs) && ready(stores.traces) && ready(stores.profiles) { 200 } else { 503 },"{}")
+    }
+    let profiles = path == "/v1development/profiles" || path == "/v1/profiles"
+    let ingest = profiles || path == "/v1/metrics" || path == "/v1/logs" || path == "/v1/traces"
+    let ok = if ingest { authorized(req,rx,db.config.ingest_token) }
+             else { authorized(req,rx,db.config.query_token) }
+    if !ok { return json(401,"{}").with_header("WWW-Authenticate","Bearer") }
+    if path == "/status/traces" { return status(stores.traces) }
+    if path == "/status/profiles" { return status(stores.profiles) }
+    if path == "/status/logs" { return status(stores.logs) }
+    if path == "/status" { return status(db) }
+    if path == "/metrics" { return scrape(stores) }
+    if req.head.method != .Post { return json(405,"{}") }
+    if ingest {
+        let ct = http.request_header(req,rx,"Content-Type") ?? ""
+        let media = ct.split(";")[0].trim()
+        let as_json = std.text.eq_ignore_ascii_case(media,"application/json")
+        if !as_json && !std.text.eq_ignore_ascii_case(media,"application/x-protobuf") { return json(415,"{}") }
+        let encoding = http.request_header(req,rx,"Content-Encoding") ?? "identity"
+        let gzip = std.text.eq_ignore_ascii_case(encoding,"gzip")
+        if !gzip && !std.text.eq_ignore_ascii_case(encoding,"identity") { return json(415,"{}") }
+        if profiles { return receive_export(stores.profiles,body,gzip,as_json,std.sys.Clock.now()) }
+        if path == "/v1/traces" { return receive_export(stores.traces,body,gzip,as_json,std.sys.Clock.now()) }
+        if path == "/v1/logs" { return receive_export(stores.logs,body,gzip,as_json,std.sys.Clock.now()) }
+        return receive_export(db,body,gzip,as_json,std.sys.Clock.now())
+    }
+    json(404,"{}")
+}
+
+priv fn complete(data: str) -> bool fails { std.json.Bad } {
+    std.json.Cursor.new(data).field("complete")?.as_bool()?
+}
+
+priv fn handle_query(stores: Stores, req: http.Request) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock, Native } {
+    let db = stores.metrics
+    defer release(db.scanning)
+    let parsed: Option<Query> = try query_args(req.body_bytes())
+    let .Some(q) = parsed else { return json(400,"{}") }
+    if q.correlate {
+        let deadline = std.sys.Clock.now()+5000000000
+        let spans = scan(stores.traces,q,deadline-2500000000)
+        let logs = q.clone()
+        logs.signal = .Logs
+        let records = scan(stores.logs,logs,deadline)
+        let ok = (complete(spans) ?? false) && (complete(records) ?? false)
+        if spans.len()+records.len() > 8388544 { return json(200,"{\"complete\":false,\"error\":\"correlation exceeds 8 MiB\"}") }
+        return json(200,"{\"complete\":$ok,\"traces\":$spans,\"logs\":$records}")
+    }
+    if q.signal == .Traces { return json(200,scan(stores.traces,q)) }
+    if q.signal == .Profiles { return json(200,scan(stores.profiles,q)) }
+    if q.signal == .Logs { return json(200,scan(stores.logs,q)) }
+    json(200,scan(db,q))
+}
+
+priv fn scrape(stores: Stores) -> http.Response needs { std.sys.Fs, Native } {
+    let counters = {
+        let .Ok(cat) = try stores.logs.state.recv() else { return json(503,"{}") }
+        defer restore(stores.logs,move cat)
+        "gs_logs_accepted_batches_total ${cat.accepted}\ngs_logs_pending_segments ${cat.pending}\ngs_logs_local_bytes ${cat.used}\n"
+    }
+    {
+        let .Ok(cat) = try stores.traces.state.recv() else { return json(503,"{}") }
+        defer restore(stores.traces,move cat)
+        counters.push("gs_traces_accepted_batches_total ${cat.accepted}\ngs_traces_pending_segments ${cat.pending}\ngs_traces_local_bytes ${cat.used}\n")
+    }
+    {
+        let .Ok(cat) = try stores.profiles.state.recv() else { return json(503,"{}") }
+        defer restore(stores.profiles,move cat)
+        counters.push("gs_profiles_accepted_batches_total ${cat.accepted}\ngs_profiles_pending_segments ${cat.pending}\ngs_profiles_local_bytes ${cat.used}\n")
+    }
+    let peak = peak_kib()
+    let cpu = Native.cpu()
+    let .Ok(cat) = try stores.metrics.state.recv() else { return json(503,"{}") }
+    defer restore(stores.metrics,move cat)
+    metrics(cat,cpu,peak,disk_used(stores.metrics.disk),counters)
+}
+
+priv fn status(db: Engine) -> http.Response needs { std.sys.Fs, Native } {
+    let peak = peak_kib()
+    let cpu = Native.cpu()
+    let .Ok(cat) = try db.state.recv() else { return json(503,"{}") }
+    defer restore(db,move cat)
+    return json(200,"{\"index_bytes\":${cat.index_bytes},\"cache_bytes\":${cat.cached_bytes},\"peak_kib\":$peak,\"cpu_seconds\":$cpu,\"validation_ns\":${cat.validation_ns},\"queue_ns\":${cat.queue_ns},\"catalog_wait_ns\":${cat.catalog_wait_ns},\"wal_ns\":${cat.wal_ns},\"accepted\":${cat.accepted},\"commits\":${cat.commits},\"replayed\":${cat.replayed},\"pending_bytes\":${cat.pending_bytes},\"last\":${cat.last},\"pending\":${cat.pending},\"compacted\":${cat.compacted},\"maintenance_errors\":${cat.maintenance_errors},\"expired_through\":${cat.floor},\"published\":${cat.head},\"bytes\":${cat.used},\"failed\":${cat.failed}}")
+}
+
+priv const QUERY_ROUTE: u32 = 3
+
+priv layer Routes(db: view Stores): http.Exchange needs { std.sys.Fs, std.sys.Clock, Native } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Post,"/v1/metrics",1)?
+        b.add(.Post,"/v1/logs",2)?
+        b.add_with_plan(.Post,"/query",QUERY_ROUTE,.Worker { max_bytes: .Some(16384) })?
+        b.add(.Get,"/healthz",4)?
+        b.add(.Get,"/readyz",5)?
+        b.add(.Get,"/status",6)?
+        b.add(.Get,"/status/logs",7)?
+        b.add(.Get,"/metrics",8)?
+        b.add(.Post,"/v1/traces",9)?
+        b.add(.Get,"/status/traces",10)?
+        b.add(.Post,"/v1development/profiles",11)?
+        b.add(.Post,"/v1/profiles",12)?
+        b.add(.Get,"/status/profiles",13)?
+    }
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        if meta.route_id == QUERY_ROUTE && !authorized(req.wire(),req.rx.view_of(),db.metrics.config.query_token) {
+            return .Reply(json(401,"{}").with_header("WWW-Authenticate","Bearer"))
+        }
+        .Proceed
+    }
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        .Reply(handle_request(db,req.wire(),req.rx.view_of()))
+    }
+}
+
+// Each HTTP shard has one bounded completion queue. Only /query is
+// offloaded. The shared scan permit still limits the whole process.
+priv linear struct ScanJob {
+    req: http.Request
+    reply: http.OffloadJob<http.Outcome>
+}
+
+priv fn cancel_scan(move job: ScanJob) {
+    let ScanJob { req: _, reply } = move job
+    http.OffloadJob.cancel(move reply)
+}
+
+priv fn run_queries(db: Stores, jobs: std.sync.Channel<ScanJob>) needs { std.sys.Fs, std.sys.Clock, Native } {
+    while (try jobs.recv()) is .Ok(job) {
+        let ScanJob { req, reply } = move job
+        let response = handle_query(db,req)
+        let _ = http.OffloadJob.complete(move reply,http.Outcome.Reply(move response))
+    }
+}
+
+priv layer Queries(scanning: view std.sync.Atomic<bool>, jobs: view std.sync.Channel<ScanJob>, replies: view http.OffloadQueue<http.Outcome>): http.WorkerLane {
+    fn is_active() -> bool { true }
+    fn is_closed() -> bool { replies.is_closed() }
+    fn max_response_bytes() -> u64 { http.DEFAULT_WORKER_MAX_RESPONSE_BYTES }
+    fn claim_reactor(_id: u64, move wake: http.OffloadWake) -> bool { wake.release(); true }
+    fn release_reactor(_id: u64) { replies.close() }
+    fn in_flight() -> u64 { replies.in_flight() }
+    fn drain_into(_id: u64, mut out: Vec<http.OffloadResult<http.Outcome>>) -> u64 {
+        replies.drain_into(mut out)
+    }
+    fn try_submit(_id: u64, conn: http.ConnId, _meta: http.RequestMeta, move req: http.Request,
+                  move _body: http.CompletedBody) -> Result<(), (http.Overloaded,http.Request)> {
+        let reply = try { replies.try_submit(conn)? } catch { err => return .Err((err,move req)) }
+        let busy = http.Overloaded { in_flight: 1, max_in_flight: 1, retry_after_secs: .Some(1) }
+        if !acquire(scanning) {
+            http.OffloadJob.cancel(move reply)
+            return .Err((busy,move req))
+        }
+        match jobs.try_send(ScanJob { req, reply }) {
+            .Ok(_) => .Ok(()),
+            .Err(err) => {
+                let job = match err { .Full { item } => move item, .Closed { item } => move item }
+                let ScanJob { req: back, reply: failed } = move job
+                http.OffloadJob.cancel(move failed)
+                release(scanning)
+                .Err((busy,move back))
+            },
+        }
+    }
+}
+
+priv fn serve(db: Stores, fd: i32, router: http.Router, jobs: std.sync.Channel<ScanJob>)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, Native }
+    fails { std.sys.IoError } {
+    let transport = http.SocketTransport { listener: fd }
+    let reactor = http.Reactor.open(http.Config { max_body: 4194304 },fd,8)?
+    defer reactor.close_sockets(transport)
+    let date = http.DateCache.new()
+    let session = http.ExchangeSession.new()
+    defer session.close()
+    let replies = http.OffloadQueue.with_wake<http.Outcome>(
+        http.OffloadOptions { max_in_flight: 1, retry_after_secs: .Some(1) },
+        http.OffloadWake.from_waker(reactor.waker()?))
+    defer http.OffloadQueue.release(move replies)
+    provide { Routes(db), http.SseHub.None, http.PipeLane.None, Queries(db.metrics.scanning,jobs,replies) } {
+        loop {
+            if std.tasks.scope_cancelled() && !reactor.is_draining() {
+                reactor.begin_drain_sockets(transport,std.sys.Clock.now()/1000000,2000)
+            }
+            if reactor.is_drained() { break }
+            reactor.wait_capped(std.sys.Clock.now()/1000000,250)?
+            reactor.dispatch_exchange_sockets(transport,router,session,date.now())?
+        }
+    }
+}
+
+priv fn drained(db: Engine) -> bool {
+    let .Ok(cat) = try db.state.recv() else { return true }
+    let done = cat.failed || cat.pending == 0
+    cat.deadline = 0
+    restore(db,move cat)
+    if !done { let _ = db.seal.try_send(1) }
+    done
+}
+
+priv linear struct Storage {
+    dir: std.os.Fd
+    state: std.sync.Channel<Catalog>
+    writes: std.sync.Channel<Write>
+    seal: std.sync.Channel<u8>
+    publish: std.sync.Channel<u8>
+}
+
+priv fn open_storage(c: Config) -> Storage needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(c.root)?
+    let dir = std.sys.Fs.open(c.root,.Read)?
+    errdefer std.sys.Fs.close_quiet(move dir)
+    std.sys.Fs.lock(dir,.ExclusiveNonBlocking)?
+    Storage { dir, state: std.sync.Channel.new<Catalog>(1), writes: std.sync.Channel.new<Write>(4),
+              seal: std.sync.Channel.new<u8>(1), publish: std.sync.Channel.new<u8>(1) }
+}
+
+priv fn close_storage(move storage: Storage) needs { std.sys.Fs } {
+    let Storage { dir, state, writes, seal, publish } = move storage
+    std.sync.Channel.close_drain(move writes) { move job => discard_write(move job) }
+    std.sync.Channel.release(move publish)
+    std.sync.Channel.release(move seal)
+    std.sync.Channel.release(move state)
+    std.sys.Fs.close_quiet(move dir)
+}
+
+priv fn engine(c: Config, storage: Storage, disk: std.sync.Atomic<u64>, scanning: std.sync.Atomic<bool>)
+    -> Engine from { storage, disk, scanning } needs { std.sys.Fs, Native }
+    fails { std.sys.IoError, Invalid, std.json.Bad, std.Malformed } {
+    let db = Engine { disk, scanning, config: c.clone(), state: storage.state, writes: storage.writes,
+                      seal: storage.seal, publish: storage.publish }
+    restore(db,recover(c)?)
+    db
+}
+
+priv fn start(c: Config, port: u16, rpc: u16)
+    needs { Native, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.tasks.Tasks, std.sys.Stdio, std.sys.Signals }
+    fails { std.sys.IoError, Invalid, std.json.Bad, std.Malformed } {
+    let disk = std.sync.Atomic.new<u64>(0u64)
+    let scanning = std.sync.Atomic.new(false)
+    let metrics = open_storage(c)?
+    defer close_storage(move metrics)
+    let db = engine(c,metrics,disk,scanning)?
+    let lc = record_config(c,.Logs)
+    let logs = open_storage(lc)?
+    defer close_storage(move logs)
+    let log_db = engine(lc,logs,disk,scanning)?
+    let tc = record_config(c,.Traces)
+    let traces = open_storage(tc)?
+    defer close_storage(move traces)
+    let trace_db = engine(tc,traces,disk,scanning)?
+    let pc = record_config(c,.Profiles)
+    let profiles = open_storage(pc)?
+    defer close_storage(move profiles)
+    let profile_db = engine(pc,profiles,disk,scanning)?
+    let stores = Stores { metrics: db, logs: log_db, traces: trace_db, profiles: profile_db }
+    let .Ok(router) = provide { Routes(stores) } { try http.compile_exchange() } else { fail Invalid {} }
+    let jobs = std.sync.Channel.new<ScanJob>(1)
+    defer std.sync.Channel.close_drain(move jobs) { move job => cancel_scan(move job) }
+    let sockets = http.listen_shards(http.LOOPBACK,port,4)?
+    defer http.ListenerShards.close(move sockets)
+    let fds = sockets.borrowed()
+    let signals = std.sys.Signals.open([std.sys.Signal.Int,std.sys.Signal.Term])?
+    defer { std.sys.Signals.close(move signals) ?? () }
+    let upkeep = maintenance_enabled(c) || (!c.remote.is_empty() && std.sys.Fs.exists("${c.root}/cleanup")?)
+    scope {
+        let reader = fork { run_queries(stores,jobs) }
+        defer std.tasks.Task.cancel(move reader)
+        defer std.sync.Channel.close(jobs)
+        let writer = fork { writer_loop(db,stores) }
+        let log_writer = fork { writer_loop(log_db,stores) }
+        let log_sealer = fork { sealer(log_db) }
+        let log_publisher = fork { if !lc.remote.is_empty() { publisher(log_db) } }
+        let log_caretaker = fork { if !lc.remote.is_empty() { maintain(log_db) } }
+        defer std.tasks.Task.cancel(move log_writer)
+        defer std.tasks.Task.cancel(move log_sealer)
+        defer std.tasks.Task.cancel(move log_publisher)
+        defer std.tasks.Task.cancel(move log_caretaker)
+        defer std.sync.Channel.close(log_db.writes)
+        let trace_writer = fork { writer_loop(trace_db,stores) }
+        let trace_sealer = fork { sealer(trace_db) }
+        let trace_publisher = fork { if !tc.remote.is_empty() { publisher(trace_db) } }
+        let trace_caretaker = fork { if !tc.remote.is_empty() { maintain(trace_db) } }
+        defer std.tasks.Task.cancel(move trace_writer)
+        defer std.tasks.Task.cancel(move trace_sealer)
+        defer std.tasks.Task.cancel(move trace_publisher)
+        defer std.tasks.Task.cancel(move trace_caretaker)
+        defer std.sync.Channel.close(trace_db.writes)
+        let profile_writer = fork { writer_loop(profile_db,stores) }
+        let profile_sealer = fork { sealer(profile_db) }
+        let profile_publisher = fork { if !pc.remote.is_empty() { publisher(profile_db) } }
+        let profile_caretaker = fork { if !pc.remote.is_empty() { maintain(profile_db) } }
+        defer std.tasks.Task.cancel(move profile_writer)
+        defer std.tasks.Task.cancel(move profile_sealer)
+        defer std.tasks.Task.cancel(move profile_publisher)
+        defer std.tasks.Task.cancel(move profile_caretaker)
+        defer std.sync.Channel.close(profile_db.writes)
+        let sealer = fork { sealer(db) }
+        let caretaker = fork { if upkeep { maintain(db) } }
+        defer std.tasks.Task.cancel(move caretaker)
+        let publisher = fork { if !db.config.remote.is_empty() { publisher(db) } }
+        defer std.tasks.Task.cancel(move writer)
+        defer std.tasks.Task.cancel(move sealer)
+        defer std.tasks.Task.cancel(move publisher)
+        defer std.sync.Channel.close(db.writes)
+        // Stop accepting calls before closing the queue. The writer and
+        // sealer live in the outer scope until all network workers exit.
+        scope {
+            let http_workers = Vec.new_linear<std.tasks.Task<(),std.sys.IoError>>()
+            for fd in fds {
+                let raw = fd.raw_fd()
+                let worker = fork { serve(stores,raw,router,jobs)? }
+                http_workers.push_linear(move worker)
+            }
+            defer { for worker in move http_workers { std.tasks.Task.cancel(move worker) } }
+            if rpc == 0 { await_stop(signals,sockets.port())? }
+            else { serve_rpc(stores,rpc,signals,sockets.port())? }
+        }
+        let end = std.sys.Clock.now()+5000000000
+        loop {
+            let done = drained(db)
+            let logs_done = drained(log_db)
+            let traces_done = drained(trace_db)
+            let profiles_done = drained(profile_db)
+            if (profiles_done && traces_done && logs_done && done) || std.sys.Clock.now() >= end { break }
+            std.sys.Clock.sleep(std.time.Duration { ns: 10000000 })
+        }
+    }
+}
+
+priv fn run() -> u8 needs { Native, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.tasks.Tasks, std.sys.Stdio, std.sys.Signals }
+    fails { std.sys.IoError, Invalid, std.json.Bad, std.Malformed } {
+    let args = std.os.args()
+    if args.len() == 1 && args[0] == "--version" { std.sys.Stdio.write_out("0.0.1\n")?; return 0 }
+    if Native.init() == 0 { fail Invalid {} }
+    if !args.is_empty() && (args[0] == "correlate" || args[0] == "metrics" || args[0] == "logs" || args[0] == "profiles" || args[0] == "traces" || args[0] == "attributes" || (args.len() >= 2 && args[0] == "query")) { return cli(args)? }
+    if args.len() == 2 && args[0] == "verify" {
+        let (c,_) = configuration(args[1],"native")?
+        let current: u64 = 0
+        let result: Option<()> = try verify(c,mut current)
+        for signal in [Signal.Logs,Signal.Traces,Signal.Profiles] {
+            if result.is_none() { break }
+            let store = record_config(c,signal)
+            if !std.sys.Fs.exists(store.root)? { continue }
+            current = 0
+            result = try verify(store,mut current)
+            if result.is_none() {
+                let name = if signal == .Logs { "Log" } else if signal == .Traces { "Trace" } else { "Profile" }
+                std.sys.Stdio.eprintln("$name store verification failed.")
+            }
+        }
+        if result.is_none() {
+            if current == 0 { std.sys.Stdio.eprintln("Cannot verify store. Check the lock, storage mode and publication markers.") }
+            else { std.sys.Stdio.eprintln("Verification failed for segment or WAL $current.") }
+            return 1
+        }
+        std.sys.Stdio.write_out("Storage OK\n")?
+        return 0
+    }
+    if args.len() == 1 && args[0] == "check-config" {
+        let _ = configuration("","native")?
+        std.sys.Stdio.write_out("Configuration OK\n")?
+        return 0
+    }
+    if args.len() != 4 || args[0] != "serve" { fail Invalid {} }
+    let (c,rpc) = configuration(args[1],args[2])?
+    if c.format == 1 && Native.parquet() == 0 {
+        std.sys.Stdio.eprintln("Parquet requires the comparison build")
+        return 1
+    }
+    let port = number(args[3])?
+    if port > 65535 { fail Invalid {} }
+    if rpc != 0 && rpc.to_u64() == port { fail Invalid {} }
+    start(c,port.to_u16(),rpc)?
+    0
+}
+
+pub fn main() {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native } {
+        let code: Option<u8> = try run()
+        if code.is_none() {
+            std.sys.Stdio.eprintln("Check the storage directory, endpoint and arguments.\nUsage: gs --version | gs check-config | gs verify DIRECTORY\n       gs serve DIRECTORY native|parquet PORT\n       gs query URL [--name NAME] [--start NS] [--end NS] [--limit N]\n       gs correlate TRACE_ID [--span-id HEX] [--url URL]\n       gs profiles [NAME] [--url URL]\n       gs traces [NAME] [--trace-id HEX] [--span-id HEX] [--min-duration-ns N] [--status-code N] [--url URL]\n       gs logs [--contains TEXT] [--min-severity N] [--trace-id HEX] [--span-id HEX] [--url URL]\n       gs metrics [NAME] | gs attributes [NAME] [--url URL]\n       [--where KEY=VALUE] [--since 1h] [--stream] [--sum|--avg|--min|--max|--rate|--p99] [--group-by KEY] [--step 1m]")
+        }
+        std.sys.Process.exit(code ?? 1)
+    }
+}

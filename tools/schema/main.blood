@@ -1,0 +1,67 @@
+namespace schema
+
+pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    let sources = Vec.new<proto.gen.SourceFile>()
+    for path in move std.os.args() {
+        let source = std.sys.Fs.read_text("../../build/$path")?
+        sources.push(proto.gen.SourceFile { path, source })
+    }
+    let built = proto.gen.build_schema_grpc(move sources)
+    let .Some(schema) = built.schema else {
+        std.sys.Stdio.eprintln(proto.gen.render_diagnostics(built.diagnostics))
+        std.sys.Process.exit(1)
+        return
+    }
+    let out = std.bytes.Bytes.new()
+    for file in proto.gen.generate_all(schema) {
+        out.push_str(file.content)
+        out.push_str("\n")
+    }
+    json_schema(mut out,schema)
+    std.sys.Fs.write("../../src/otel_generated.blood", out.into_vec())?
+}
+
+// The receiver transcodes JSON to the same wire messages as binary senders.
+priv fn json_field(mut out: std.bytes.Bytes, names: Map<str,str>, f: proto.gen.Field, oneof: bool) {
+    let key = ""
+    let upper = false
+    let bytes: [u8] = f.name
+    for b in bytes {
+        if b == '_' { upper = true; continue }
+        if upper && b >= 'a' && b <= 'z' { key.push_byte(b-32) } else { key.push_byte(b) }
+        upper = false
+    }
+    let .Plain { typ } = f.typ else { return }
+    let kind = match typ {
+        .Scalar { scalar } => scalar.proto_name(),
+        .Enum { name } => "enum",
+        .Message { name } => names.lookup(name) ?? "unknown"
+    }
+    let repeated = f.label == .Repeated
+    out.push_str("            if std.json.key_eq(key,\"$key\") { return (${f.number},.K$kind,$repeated,$oneof) }\n")
+}
+
+priv fn json_schema(mut out: std.bytes.Bytes, schema: proto.gen.Schema) {
+    let names = Map.new<str,str>()
+    out.push_str("\nnamespace golden\n@derive(Copy, Eq) priv enum WireKind { Kunknown, Kstring, Kbool, Kbytes, Kdouble, Kint32, Kint64, Ksfixed64, Ksint32, Kenum, Kuint32, Kuint64, Kfixed32, Kfixed64,\n")
+    for file in schema.files {
+        for m in file.messages {
+            names.insert(m.full_name.clone(),m.blood_name.clone())
+            out.push_str("    K${m.blood_name},\n")
+        }
+    }
+    out.push_str("}\npriv fn wire_field(msg: WireKind, key: [u8]) -> (u32,WireKind,bool,bool) {\n    match msg {\n")
+    for file in schema.files {
+        for m in file.messages {
+            out.push_str("        .K${m.blood_name} => {\n")
+            for member in m.members {
+                match member {
+                    .Field { field } => json_field(mut out,names,field,false),
+                    .Oneof { oneof } => { for f in oneof.fields { json_field(mut out,names,f,true) } }
+                }
+            }
+            out.push_str("        },\n")
+        }
+    }
+    out.push_str("        _ => (),\n    }\n    (0,.Kunknown,false,false)\n}\n")
+}

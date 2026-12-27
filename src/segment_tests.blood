@@ -1,0 +1,49 @@
+namespace golden
+
+test "round trip repeated series and changing timestamps" {
+    let rows = [Point { series: 1, time: 100, value: 8 }, Point { series: 1, time: 101, value: 9 }]
+    let packed = Vec.filled<u8>(64, 0)
+    assert pack(rows, mut packed.view_of_mut()) == 64
+    let restored = Vec.filled<Point>(2, Point { series: 0, time: 0, value: 0 })
+    assert unpack(packed, mut restored.view_of_mut()) == 2
+    assert(restored.len() == 2)
+    assert(restored[1].time == 101)
+    assert(restored[1].value == 9)
+}
+
+test "native columns preserve arbitrary float bits and out of order timestamps" {
+    let rows = [Point { series: 3, time: 125, value: std.u64.MAX, start: 1 }, Point { series: 4, time: 122, value: 0, start: 100 }]
+    let data = Vec.filled<u8>(64, 0)
+    assert pack(rows, mut data.view_of_mut()) == 64
+    assert data[24] == 7
+    let restored = Vec.filled<Point>(2, Point { series: 0, time: 0, value: 0 })
+    assert unpack(data, mut restored.view_of_mut()) == 2
+    assert restored[0].value == std.u64.MAX
+    assert restored[1].time == 122
+    assert restored[1].start == 100
+}
+
+test "legacy JSON descriptors retain point and resource attributes separately" {
+    let data = "[[{\"resource\":{\"attributes\":[]},\"name\":\"x\",\"attributes\":[{\"key\":\"id\"}]}],[]]"
+    let b = Batch {}
+    read_dictionary(std.compress.zstd.compress(data),.Full,mut b)?
+    assert b.headers[0] == "{\"resource\":{\"attributes\":[]},\"name\":\"x\"}"
+    assert b.header_ids[0] == 0
+    assert b.series[0] == "[{\"key\":\"id\"}]"
+}
+
+test "reject invalid dictionary lengths and header references" {
+    let b = Batch { rows: [Point { series: 0, time: 1, value: 1 }] }
+    let data = std.bytes.Bytes.with_capacity(32)
+    data.push_str("GD02")
+    data.push_u32_le(1)
+    data.push_u32_le(1)
+    data.push_u32_le(0)
+    data.push_u32_le(2)
+    let truncated: Option<()> = try read_dictionary(std.compress.zstd.compress(data.view_of()),.Full,mut b)
+    assert truncated.is_none()
+    data.push_str("{}")
+    data.push_u32_le(1)
+    let bad: Option<()> = try read_dictionary(std.compress.zstd.compress(data.view_of()),.Headers,mut b)
+    assert bad.is_none()
+}

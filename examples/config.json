@@ -1,0 +1,7 @@
+{
+  "GS_GRPC_PORT": 4317,
+  "GS_MAX_BYTES": 1073741824,
+  "GS_LOCAL_SECONDS": 86400,
+  "GS_INGEST_TOKEN_FILE": "secrets/ingest",
+  "GS_QUERY_TOKEN_FILE": "secrets/query"
+}

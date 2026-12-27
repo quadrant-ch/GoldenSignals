@@ -1,0 +1,4 @@
+opentelemetry-proto==1.46.2
+moto[server]>=5,<6
+googleapis-common-protos>=1.70,<2
+grpcio>=1.70,<2

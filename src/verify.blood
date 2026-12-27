@@ -1,0 +1,115 @@
+namespace golden
+
+priv fn verify_segment(bytes: [u8], m: Manifest, roll: Option<Reduced>, signal: Signal)
+    needs { Native } fails { Invalid, std.json.Bad, std.Malformed } {
+    let stored = m.clone()
+    if roll is .Some(r) {
+        if r.step == 0 || r.count > m.count { fail Invalid {} }
+        stored.count = r.count
+        stored.checksum = .Some(r.checksum)
+    }
+    if stored.checksum != .Some(std.hash.xxh64(bytes,stored.count)) { fail Invalid {} }
+    if roll.is_none() && m.columns is .Some(cols) {
+        if std.json.encode(column_map(bytes,m.count)?) != std.json.encode(cols) { fail Invalid {} }
+    }
+    let b = load(bytes,stored)?
+    if m.trace_filter is .Some(filter) {
+        let keys = std.bytes.Bytes.new()
+        if signal == .Logs {
+            for record in b.payloads {
+                if std.json.Cursor.new(record).opt_field("traceId")? is .Some(value) {
+                    let .Ok(id) = try std.enc.hex_decode_vec(value.as_str()?) else { fail Invalid {} }
+                    if id.len() != 16 { fail Invalid {} }
+                    keys.push_bytes(id)
+                }
+            }
+        } else { keys.push_bytes(b.span_keys) }
+        let expected = trace_filter(keys.view_of(),m.checksum ?? 0)
+        if filter.bits != expected.bits || filter.checksum != expected.checksum { fail Invalid {} }
+    }
+    let bounds = describe(b.rows,m.id,m.format)
+    let types = Vec.new<bool>()
+    for h in b.headers {
+        let kind = std.json.Cursor.new(h).field("type")?.as_str()?
+        if (kind == "profile") != (signal == .Profiles) || (kind == "log") != (signal == .Logs) || (kind == "span") != (signal == .Traces) { fail Invalid {} }
+        types.push(structured(kind))
+    }
+    for p in b.rows {
+        if (signal == .Logs && p.start > 24) || p.series >= b.header_ids.len() { fail Invalid {} }
+        let h = b.header_ids[p.series]
+        if h >= types.len() || (types[h] && p.value >= b.payloads.len()) { fail Invalid {} }
+    }
+    for note in b.annotations {
+        if note.row >= b.rows.len() { fail Invalid {} }
+        if note.summary is .Some(s) {
+            if s.count < 2 || s.count-1 > m.count-bounds.count || s.last < b.rows[note.row].time { fail Invalid {} }
+            bounds.count += s.count-1
+            bounds.last = std.num.max(bounds.last,s.last)
+        }
+    }
+    if bounds.first != m.first || bounds.last != m.last || bounds.count != m.count { fail Invalid {} }
+}
+
+// Never call recovery here. It may finish interrupted maintenance or remove files.
+priv fn verify(c: Config, mut current: u64) needs { Native, std.sys.Fs }
+    fails { Invalid, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let root = c.root
+    let dir = std.sys.Fs.open(root,.Read)?
+    defer std.sys.Fs.close_quiet(move dir)
+    std.sys.Fs.lock(dir,.ExclusiveNonBlocking)?
+    let mode = store_mode(c)
+    if std.sys.Fs.read_text("$root/mode")? != mode { fail Invalid {} }
+    let head: u64 = 0
+    let floor: u64 = 0
+    if !c.remote.is_empty() {
+        head = number(std.sys.Fs.read_text("$root/published")?)?
+        floor = number(std.sys.Fs.read_text("$root/floor")?)?
+        if floor > head || head == std.u64.MAX || head != number(std.text.from_utf8_slice(get(c,"HEAD")?)?)? ||
+           floor != number(std.text.from_utf8_slice(get(c,"FLOOR")?)?)? { fail Invalid {} }
+        for id in floor+1..=head {
+            current = id
+            if !std.sys.Fs.exists("$root/$id.json")? { fail Invalid {} }
+        }
+    }
+    for file in std.sys.Fs.list(root)? {
+        let name = file.name
+        if !name.ends_with(".json") && !name.ends_with(".wal") && !name.ends_with(".seg") && !name.ends_with(".roll") { continue }
+        current = 0
+        let id = number(name.split(".")[0])?
+        current = id
+        if !name.starts_with("$id.") || name.split(".").len() != 2 || id == 0 || id == std.u64.MAX { fail Invalid {} }
+        let key = "$root/$id"
+        if name.ends_with(".wal") {
+            let data = std.sys.Fs.read("$root/$name")?
+            let decoded: Option<Batch> = try replay(data,c.signal)
+            if decoded.is_none() { fail Invalid {} }
+            if data[0] == 0 {
+                let at: u64 = 0
+                while at < data.len() {
+                    at = frame_end(data,at)?
+                    if at == 0 { fail Invalid {} }
+                }
+            }
+            continue
+        }
+        if !name.ends_with(".json") {
+            if !std.sys.Fs.exists("$key.json")? { fail Invalid {} }
+            continue
+        }
+        let m = std.json.decode_bytes<Manifest>(std.sys.Fs.read("$key.json")?)?
+        if m.id != id || m.format > 1 || m.count == 0 || (m.format == 1 && Native.parquet() == 0) { fail Invalid {} }
+        let suffix = local_suffix(m)
+        let published = id > floor && id <= head
+        if std.sys.Fs.exists("$key.$suffix")? {
+            verify_segment(std.sys.Fs.read("$key.$suffix")?,m,m.local_roll,c.signal)?
+        } else if !published { fail Invalid {} }
+        if published {
+            let remote = std.json.decode_bytes<Manifest>(get(c,"$id.json")?)?
+            let expected = m.clone()
+            expected.local_roll = .None
+            if std.json.encode(remote) != std.json.encode(expected) { fail Invalid {} }
+            let ext = if m.remote_roll.is_some() { "roll" } else { "seg" }
+            verify_segment(get(c,"$id.$ext")?,m,m.remote_roll,c.signal)?
+        }
+    }
+}

@@ -1,0 +1,183 @@
+namespace golden
+
+// One filter per published log or trace segment. Keys are full binary trace IDs,
+// independent of the span order. Repeated IDs set the same bits.
+@derive(std.Json)
+priv struct TraceFilter {
+    bits: str
+    checksum: u64
+}
+
+priv fn probe(hash: u64, step: u64, bytes: u64) -> u64 {
+    // Both halves fit in 32 bits, so the six probes cannot overflow.
+    ((hash & 4294967295) + step*((hash >> 32) | 1)) % (8*bytes)
+}
+
+priv fn trace_filter(keys: [u8], seed: u64) -> TraceFilter {
+    let runs: u64 = 0
+    for i in 0..keys.len()/16 {
+        let at = i*16
+        if at == 0 || keys[at-16..at] != keys[at..at+16] { runs += 1 }
+    }
+    let size = std.num.min(32768u64,std.num.max(32u64,(runs*10+7)/8))
+    let bits = Vec.filled<u8>(size,0)
+    for i in 0..keys.len()/16 {
+        let at = i*16
+        if at > 0 && keys[at-16..at] == keys[at..at+16] { continue }
+        let hash = std.hash.xxh64(keys[at..at+16],seed)
+        for j in 0..6 {
+            let bit = probe(hash,j,size)
+            bits[bit/8] = bits[bit/8] | (1u64 << (bit%8)).to_u8()
+        }
+    }
+    TraceFilter { bits: base64(bits), checksum: std.hash.xxh64(bits,seed) }
+}
+
+// Keep the wire representation on disk. An empty vector marks a damaged
+// filter so unrelated queries remain available and ID lookups report a gap.
+priv fn unpack_filter(mut m: Manifest) -> Option<Vec<u8>> {
+    let .Some(filter) = m.trace_filter else { return .None }
+    let seed = m.checksum ?? 0
+    let bits = decode_filter(filter,seed)
+    m.trace_filter = .None
+    .Some(move bits)
+}
+
+priv fn decode_filter(filter: TraceFilter, seed: u64) -> Vec<u8> {
+    if filter.bits.len() > 43692 { return [] }
+    let .Ok(bits) = try std.enc.base64_decode_vec(filter.bits,.Standard) else { return [] }
+    if bits.is_empty() || bits.len() > 32768 || std.hash.xxh64(bits,seed) != filter.checksum { return [] }
+    move bits
+}
+
+priv fn possible_trace(bits: [u8], id: [u8], seed: u64) -> bool {
+    let hash = std.hash.xxh64(id,seed)
+    for j in 0..6 {
+        let bit = probe(hash,j,bits.len())
+        if (bits[bit/8] & (1u64 << (bit%8)).to_u8()) == 0 { return false }
+    }
+    true
+}
+
+@derive(std.Json)
+priv struct Column {
+    offset: u64
+    size: u64
+    checksum: u64
+}
+
+@derive(std.Json)
+priv struct Columns {
+    total: u64
+    points: Column
+    codes: Option<Column> = .None
+    ids: Option<Column> = .None
+}
+
+priv fn column(data: [u8], offset: u64, size: u64, count: u64) -> Column {
+    Column { offset, size, checksum: std.hash.xxh64(data[offset..offset+size],count) }
+}
+
+priv fn next_frame(data: [u8], at: u64) -> u64 fails { Invalid } {
+    if at >= data.len() { fail Invalid {} }
+    let .Ok((_,n)) = try std.compress.zstd.scan_frame(data[at..]) else { fail Invalid {} }
+    if n == 0 || n >= data.len()-at { fail Invalid {} }
+    n
+}
+
+// Record the compressed boundaries without changing the shared segment format.
+priv fn column_map(data: [u8], count: u64) -> Columns fails { Invalid } {
+    if data.len() < 8 { fail Invalid {} }
+    let at: u64 = 4
+    let size = read_size(data,mut at)?
+    if size >= data.len()-at { fail Invalid {} }
+    let end = at+size
+    let cols = Columns { total: data.len(), points: column(data,end,data.len()-end,count) }
+    if word_prefix(data) == "GT01" {
+        at += next_frame(data[..end],at)?
+        let codes = next_frame(data[..end],at)?
+        cols.codes = .Some(column(data,at,codes,count))
+        at += codes
+        cols.ids = .Some(column(data,at,next_frame(data[..end],at)?,count))
+    }
+    cols
+}
+
+priv fn checked_frame(data: [u8], col: Column, count: u64) -> Vec<u8> fails { Invalid } {
+    if data.len() != col.size || std.hash.xxh64(data,count) != col.checksum { fail Invalid {} }
+    expand(data)?
+}
+
+// Adjacent status and trace ID frames share a single GET when both are
+// needed. Validate each frame separately before exposing its contents.
+priv fn fetch_columns(url: str, col: Column, next: Option<Column>, total: u64, m: Manifest, deadline: u64)
+    -> (Vec<u8>,Vec<u8>) needs { Native, std.sys.Clock } fails { Invalid } {
+    let t = std.sys.Clock.now()
+    if t >= deadline || total > 268435456 || col.offset >= total || col.size == 0 || col.size > total-col.offset { fail Invalid {} }
+    let end = col.offset+col.size
+    if next is .Some(extra) {
+        if extra.offset != end || extra.size == 0 || extra.size > total-end { fail Invalid {} }
+        end += extra.size
+    }
+    let data = consume(Native.read_range(url,col.offset,end-1,(deadline-t+999999)/1000000))?
+    // A store that ignores Range can still serve the request safely.
+    let offset: u64 = 0
+    if data.len() == total {
+        if m.checksum != .Some(std.hash.xxh64(data,m.count)) { fail Invalid {} }
+        offset = col.offset
+    } else if data.len() != end-col.offset { fail Invalid {} }
+    let first = checked_frame(data[offset..offset+col.size],col,m.count)?
+    if next is .Some(extra) {
+        let at = offset+col.size
+        return (move first,checked_frame(data[at..at+extra.size],extra,m.count)?)
+    }
+    (move first,[])
+}
+
+priv fn remote_count(url: str, cols: Columns, m: Manifest, q: Query, mut out: ResultSet) -> bool
+    needs { Native, std.sys.Clock } fails { Invalid } {
+    if m.count == 0 || m.count > 4194304 { fail Invalid {} }
+    let bounded = q.start > m.first || q.end <= m.last
+    let numeric = bounded || q.minimum > 0
+    let filter = payload_filter(q)
+    if !numeric && !filter { return false }
+    if !q.span_id.is_empty() || (filter && q.signal != .Traces) { return false }
+    let b = Batch {}
+    if filter {
+        let .Some(codes) = cols.codes else { return false }
+        let .Some(ids) = cols.ids else { return false }
+        if q.status_code.is_some() {
+            let next: Option<Column> = if q.trace_bytes.is_empty() { .None } else { .Some(ids) }
+            let (statuses,keys) = fetch_columns(url,codes,next,cols.total,m,out.deadline)?
+            b.span_codes = move statuses
+            b.span_keys = move keys
+            if b.span_codes.len() != m.count { fail Invalid {} }
+        } else {
+            let (keys,_) = fetch_columns(url,ids,.None,cols.total,m,out.deadline)?
+            b.span_keys = move keys
+        }
+        if !q.trace_bytes.is_empty() && b.span_keys.len() != m.count*16 { fail Invalid {} }
+    }
+    if !numeric {
+        for i in 0..m.count { if span_matches(b,i,q) { out.count += 1 } }
+        return true
+    }
+    let (raw,_) = fetch_columns(url,cols.points,.None,cols.total,m,out.deadline)?
+    if raw.len() != m.count*32 { fail Invalid {} }
+    // Decode only the XOR streams needed by the query. Trace frames
+    // use the payload ordinal stored in the value column.
+    let time: u64 = 0
+    let start: u64 = 0
+    let index: u64 = 0
+    for i in 0..m.count {
+        if bounded { time = time ^ word(raw,(m.count+i)*8) }
+        if q.minimum > 0 { start = start ^ word(raw,(3*m.count+i)*8) }
+        if filter {
+            index = index ^ word(raw,(2*m.count+i)*8)
+            if index >= m.count { fail Invalid {} }
+            if !span_matches(b,index,q) { continue }
+        }
+        if start >= q.minimum && (!bounded || (time >= q.start && time < q.end)) { out.count += 1 }
+    }
+    true
+}

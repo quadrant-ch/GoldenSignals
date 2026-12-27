@@ -1,0 +1,84 @@
+namespace golden
+
+priv fn signed_json(mut v: std.json.Pull) -> i64 fails { Invalid, std.json.Bad } {
+    if v.peek_kind()? != .Str { return v.read_i64()? }
+    let n: Option<i64> = try std.num.parse_i64(v.read_str()?)
+    let .Some(x) = n else { fail Invalid {} }
+    x
+}
+
+priv fn json_scalar(mut w: proto.Writer, id: proto.FieldNumber, hex: bool, kind: WireKind, mut v: std.json.Pull, depth: u64)
+    fails { Invalid, std.json.Bad, std.Malformed } {
+    if kind == .Kstring {
+        let scratch = std.bytes.Bytes.new()
+        w.present_bytes(id,v.read_str_bytes(mut scratch)?)
+    }
+    else if kind == .Kbool { w.present_bool(id,v.read_bool()?) }
+    else if kind == .Kbytes {
+        let s = v.read_str()?
+        if hex { w.present_bytes(id,std.enc.hex_decode_vec(s)?) }
+        else { w.present_bytes(id,std.enc.base64_decode_vec(s,.Standard)?) }
+    } else if kind == .Kdouble {
+        let x = if v.peek_kind()? == .Str {
+            match v.read_str()? {
+                "NaN" => std.f64.NAN,
+                "Infinity" => std.f64.INFINITY,
+                "-Infinity" => -std.f64.INFINITY,
+                _ => { fail Invalid {} }
+            }
+        } else { v.read_f64()? }
+        w.present_double(id,x)
+    } else if kind == .Kint64 { w.present_int64(id,signed_json(mut v)?) }
+    else if kind == .Ksfixed64 { w.present_sfixed64(id,signed_json(mut v)?) }
+    else if kind == .Kint32 || kind == .Ksint32 || kind == .Kenum {
+        let n = v.read_i64()?
+        if n < -2147483648 || n > 2147483647 { fail Invalid {} }
+        if kind == .Ksint32 { w.present_sint32(id,n.to_i32()) }
+        else { w.present_int32(id,n.to_i32()) }
+    } else if kind == .Kuint32 || kind == .Kfixed32 || kind == .Kuint64 || kind == .Kfixed64 {
+        let n = if v.peek_kind()? == .Str { number(v.read_str()?)? } else { v.read_u64()? }
+        if (kind == .Kuint32 || kind == .Kfixed32) && n > 4294967295 { fail Invalid {} }
+        if kind == .Kfixed32 { w.present_fixed32(id,n.to_u32()) }
+        else if kind == .Kfixed64 { w.present_fixed64(id,n) } else { w.present_uint64(id,n) }
+    } else {
+        let mark = w.begin_message(id)
+        json_message(mut w,kind,mut v,depth+1)?
+        w.end_message(id,mark)
+    }
+}
+
+priv fn json_message(mut w: proto.Writer, kind: WireKind, mut doc: std.json.Pull, depth: u64)
+    fails { Invalid, std.json.Bad, std.Malformed } {
+    doc.enter_object()?
+    if depth > 64 { fail Invalid {} }
+    let seen: u64 = 0
+    let choice = false
+    while doc.next_field_key()? is .Some(key) {
+        let (id,typ,repeated,oneof) = wire_field(kind,key)
+        let hex = typ == .Kbytes && (std.json.key_eq(key,"profileId") || std.json.key_eq(key,"traceId") || std.json.key_eq(key,"spanId") || std.json.key_eq(key,"parentSpanId"))
+        if id == 0 || doc.peek_kind()? == .Null { doc.skip_value()?; continue }
+        if id < 1 || id > 63 { fail Invalid {} }
+        let bit = 1u64 << id.to_u64()
+        if (seen & bit) != 0 || (oneof && choice) { fail Invalid {} }
+        seen = seen | bit
+        if oneof { choice = true }
+        if repeated {
+            doc.enter_array()?
+            while doc.next_elem_kind()?.is_some() { json_scalar(mut w,proto.FieldNumber(id),hex,typ,mut doc,depth)? }
+        } else { json_scalar(mut w,proto.FieldNumber(id),hex,typ,mut doc,depth)? }
+    }
+}
+
+priv fn json_export(data: [u8], signal: Signal) -> Vec<u8> fails { Invalid, std.json.Bad, std.Malformed } {
+    let w = proto.Writer.with_capacity(data.len()/3)
+    let doc = std.json.Pull.new(data)
+    let kind: WireKind = match signal {
+        .Metrics => .KExportMetricsServiceRequest,
+        .Logs => .KExportLogsServiceRequest,
+        .Traces => .KExportTraceServiceRequest,
+        .Profiles => .KExportProfilesServiceRequest,
+    }
+    json_message(mut w,kind,mut doc,0)?
+    if !doc.at_end() { fail Invalid {} }
+    w.finish()
+}

@@ -1,0 +1,12 @@
+{"accepted": 21, "retained": 65443, "rejected_ms": 0.959, "local_ms": 0.307, "recovery_ms": 561.419, "remote_ms": 30.104, "partial_ms": 32.056, "workload": "stable", "round": 1}
+{"accepted": 21, "retained": 65443, "rejected_ms": 0.951, "local_ms": 0.302, "recovery_ms": 561.638, "remote_ms": 29.941, "partial_ms": 31.601, "workload": "stable", "round": 2}
+{"accepted": 21, "retained": 65443, "rejected_ms": 0.966, "local_ms": 0.301, "recovery_ms": 565.115, "remote_ms": 30.211, "partial_ms": 32.5, "workload": "stable", "round": 3}
+{"accepted": 21, "retained": 65443, "rejected_ms": 0.813, "local_ms": 0.301, "recovery_ms": 561.876, "remote_ms": 30.482, "partial_ms": 30.983, "workload": "stable", "round": 4}
+{"accepted": 21, "retained": 65443, "rejected_ms": 0.873, "local_ms": 0.291, "recovery_ms": 561.253, "remote_ms": 30.723, "partial_ms": 32.763, "workload": "stable", "round": 5}
+{"accepted": 21, "retained": 65443, "rejected_ms": 0.783, "local_ms": 0.274, "recovery_ms": 564.872, "remote_ms": 30.154, "partial_ms": 31.763, "workload": "stable", "round": 6}
+{"accepted": 5, "retained": 41171, "rejected_ms": 1.288, "local_ms": 0.268, "recovery_ms": 916.497, "remote_ms": 7.64, "partial_ms": 9.021, "workload": "turnover", "round": 1}
+{"accepted": 5, "retained": 41171, "rejected_ms": 1.415, "local_ms": 0.275, "recovery_ms": 918.118, "remote_ms": 7.456, "partial_ms": 9.75, "workload": "turnover", "round": 2}
+{"accepted": 5, "retained": 41171, "rejected_ms": 1.262, "local_ms": 0.22, "recovery_ms": 915.745, "remote_ms": 7.173, "partial_ms": 10.221, "workload": "turnover", "round": 3}
+{"accepted": 5, "retained": 41171, "rejected_ms": 1.261, "local_ms": 0.244, "recovery_ms": 912.529, "remote_ms": 7.382, "partial_ms": 9.615, "workload": "turnover", "round": 4}
+{"accepted": 5, "retained": 41171, "rejected_ms": 2.015, "local_ms": 0.215, "recovery_ms": 913.095, "remote_ms": 7.719, "partial_ms": 9.134, "workload": "turnover", "round": 5}
+{"accepted": 5, "retained": 41171, "rejected_ms": 1.355, "local_ms": 0.213, "recovery_ms": 912.654, "remote_ms": 7.306, "partial_ms": 9.074, "workload": "turnover", "round": 6}

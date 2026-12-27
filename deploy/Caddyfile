@@ -1,0 +1,15 @@
+{
+	admin off
+	auto_https off
+	servers {
+		protocols h1 h2
+	}
+}
+
+https://{$GS_TLS_HOST:localhost}:{$GS_TLS_PORT:8443} {
+	bind {$GS_TLS_BIND:127.0.0.1}
+	tls {$GS_TLS_CERT} {$GS_TLS_KEY}
+	@rpc path /opentelemetry.proto.collector.metrics.v1.MetricsService/Export /opentelemetry.proto.collector.logs.v1.LogsService/Export /opentelemetry.proto.collector.trace.v1.TraceService/Export /opentelemetry.proto.collector.profiles.v1development.ProfilesService/Export
+	reverse_proxy @rpc h2c://127.0.0.1:{$GS_GRPC_PORT:4317}
+	reverse_proxy 127.0.0.1:{$GS_HTTP_PORT:4318}
+}

@@ -1,0 +1,322 @@
+namespace golden
+
+@derive(Copy) priv struct Invalid {}
+@derive(std.Json) priv struct Annotation {
+    row: u64
+    flags: u32
+    exemplars: str
+    missing: bool
+    summary: Option<Summary> = .None
+}
+
+priv struct Batch {
+    annotations: Vec<Annotation> = []
+    rows: Vec<Point> = []
+    // Share resource and scope headers. Series contain point or log attributes.
+    headers: Vec<str> = []
+    header_ids: Vec<u64> = []
+    series: Vec<str> = []
+    payloads: Vec<str> = []
+    // Indexed by payload position, including after WAL batches are merged.
+    span_keys: Vec<u8> = []
+    span_codes: Vec<u8> = []
+    span_ids: Vec<u8> = []
+    // Only the ingestion path needs these while combining request dictionaries.
+    log_keys: Vec<u8> = []
+    dictionaries: Vec<str> = []
+    dictionary_ids: Vec<u64> = []
+    has_payload: Vec<bool> = []
+    weight: u64 = 0
+}
+
+priv fn base64(bytes: [u8]) -> str {
+    let s = ""
+    std.enc.push_base64(mut s, bytes, bytes.len(), .Standard)
+    s
+}
+
+priv fn decimal(n: f64) -> str {
+    if n.is_nan() { return "\"NaN\"" }
+    if !n.is_finite() { return if n < 0.0 { "\"-Infinity\"" } else { "\"Infinity\"" } }
+    std.json.encode(n)
+}
+
+priv fn push_value(mut out: std.bytes.Bytes, a: opentelemetry.proto.common.v1.AnyValue, strings: [str] = []) {
+    out.push_str("{")
+    if a.value is .Some(v) {
+        match v {
+            .StringValueStrindex(n) => {
+                if n > 0 && n.to_u64() < strings.len() {
+                    out.push_str("\"stringValue\":")
+                    std.json.push_str(mut out,strings[n.to_u64()])
+                }
+            },
+            .StringValue(s) => {
+                out.push_str("\"stringValue\":")
+                std.json.push_str(mut out,s)
+            },
+            .IntValue(n) => {
+                out.push_str("\"intValue\":\"")
+                out.push_i64(n)
+                out.push_str("\"")
+            },
+            .BoolValue(b) => out.push_str(if b { "\"boolValue\":true" } else { "\"boolValue\":false" }),
+            .DoubleValue(n) => out.push_str("\"doubleValue\":${decimal(n)}"),
+            .BytesValue(b) => out.push_str("\"bytesValue\":\"${base64(b)}\""),
+            .ArrayValue(array) => {
+                out.push_str("\"arrayValue\":{\"values\":[")
+                for i in 0..array.values.len() {
+                    if i > 0 { out.push_str(",") }
+                    push_value(mut out,array.values[i],strings)
+                }
+                out.push_str("]}")
+            },
+            .KvlistValue(k) => {
+                out.push_str("\"kvlistValue\":{\"values\":")
+                push_attributes(mut out,k.values,strings)
+                out.push_str("}")
+            }
+        }
+    }
+    out.push_str("}")
+}
+
+priv fn push_attributes(mut out: std.bytes.Bytes, attrs: Vec<opentelemetry.proto.common.v1.KeyValue>, strings: [str] = []) {
+    out.push_str("[")
+    for i in 0..attrs.len() {
+        if i > 0 { out.push_str(",") }
+        out.push_str("{\"key\":")
+        let key = attrs[i].key_strindex
+        if key > 0 && key.to_u64() < strings.len() { std.json.push_str(mut out,strings[key.to_u64()]) }
+        else { std.json.push_str(mut out,attrs[i].key) }
+        if attrs[i].value is .Some(v) {
+            out.push_str(",\"value\":")
+            push_value(mut out,v,strings)
+        }
+        out.push_str("}")
+    }
+    out.push_str("]")
+}
+
+priv fn attributes(attrs: Vec<opentelemetry.proto.common.v1.KeyValue>, strings: [str] = []) -> str fails { Invalid } {
+    if attrs.is_empty() { return "[]" }
+    let out = std.bytes.Bytes.with_capacity(attrs.len()*56+2)
+    push_attributes(mut out,attrs,strings)
+    let .Ok(text) = try out.into_str() else { fail Invalid {} }
+    text
+}
+
+priv fn histogram(p: opentelemetry.proto.metrics.v1.HistogramDataPoint) -> str fails { Invalid } {
+    let s = "{\"count\":\"${p.count}\""
+    if p.sum is .Some(v) { s.push(",\"sum\":${decimal(v)}") }
+    if p.min is .Some(v) { s.push(",\"min\":${decimal(v)}") }
+    if p.max is .Some(v) { s.push(",\"max\":${decimal(v)}") }
+    if p.flags != 0 { s.push(",\"flags\":${p.flags}") }
+    if !p.bucket_counts.is_empty() {
+        let counts = Vec.new<str>()
+        for n in p.bucket_counts { counts.push("$n") }
+        s.push(",\"bucketCounts\":${std.json.encode(counts)}")
+    }
+    if !p.explicit_bounds.is_empty() {
+        let bounds = Vec.new<str>()
+        for n in p.explicit_bounds { bounds.push(decimal(n)) }
+        s.push(",\"explicitBounds\":[${std.text.join(bounds, ",")}]")
+    }
+    if p.start_time_unix_nano != 0 { s.push(",\"startTimeUnixNano\":\"${p.start_time_unix_nano}\"") }
+    s.push(exemplars(p.exemplars)?)
+    s.push("}")
+    s
+}
+
+priv fn hex_id(bytes: [u8]) -> str {
+    let s = ""
+    std.enc.push_hex(mut s,bytes,bytes.len())
+    s
+}
+
+priv fn exemplars(examples: Vec<opentelemetry.proto.metrics.v1.Exemplar>) -> str fails { Invalid } {
+    let s = ""
+    if !examples.is_empty() {
+        let items = Vec.new<str>()
+        for e in examples {
+            let fields = Vec.new<str>()
+            if e.value is .Some(.AsDouble(v)) { fields.push("\"asDouble\":${decimal(v)}") }
+            if e.value is .Some(.AsInt(v)) { fields.push("\"asInt\":\"$v\"") }
+            if e.time_unix_nano != 0 { fields.push("\"timeUnixNano\":\"${e.time_unix_nano}\"") }
+            if !e.span_id.is_empty() { fields.push("\"spanId\":\"${hex_id(e.span_id)}\"") }
+            if !e.trace_id.is_empty() { fields.push("\"traceId\":\"${hex_id(e.trace_id)}\"") }
+            if !e.filtered_attributes.is_empty() { fields.push("\"filteredAttributes\":${attributes(e.filtered_attributes)?}") }
+            items.push("{${std.text.join(fields, ",")}}")
+        }
+        s.push(",\"exemplars\":[${std.text.join(items, ",")}]")
+    }
+    s
+}
+
+priv fn buckets(b: opentelemetry.proto.metrics.v1.ExponentialHistogramDataPoint_Buckets) -> str {
+    let counts = Vec.new<str>()
+    for n in b.bucket_counts { counts.push("$n") }
+    "{\"offset\":${b.offset},\"bucketCounts\":${std.json.encode(counts)}}"
+}
+
+priv fn exponential(p: opentelemetry.proto.metrics.v1.ExponentialHistogramDataPoint) -> str fails { Invalid } {
+    let s = "{\"count\":\"${p.count}\",\"scale\":${p.scale},\"zeroCount\":\"${p.zero_count}\",\"zeroThreshold\":${decimal(p.zero_threshold)}"
+    if p.sum is .Some(v) { s.push(",\"sum\":${decimal(v)}") }
+    if p.min is .Some(v) { s.push(",\"min\":${decimal(v)}") }
+    if p.max is .Some(v) { s.push(",\"max\":${decimal(v)}") }
+    if p.positive is .Some(v) { s.push(",\"positive\":${buckets(v)}") }
+    if p.negative is .Some(v) { s.push(",\"negative\":${buckets(v)}") }
+    if p.flags != 0 { s.push(",\"flags\":${p.flags}") }
+    s.push(exemplars(p.exemplars)?)
+    s.push("}")
+    s
+}
+
+priv fn summary(p: opentelemetry.proto.metrics.v1.SummaryDataPoint) -> str {
+    let values = Vec.new<str>()
+    for v in p.quantile_values {
+        values.push("{\"quantile\":${decimal(v.quantile)},\"value\":${decimal(v.value)}}")
+    }
+    let s = "{\"count\":\"${p.count}\",\"sum\":${decimal(p.sum)},\"quantileValues\":[${std.text.join(values,",")}]"
+    if p.flags != 0 { s.push(",\"flags\":${p.flags}") }
+    s.push("}")
+    s
+}
+
+priv fn structured(kind: str) -> bool {
+    kind == "profile" || kind == "log" || kind == "span" || kind == "histogram" || kind == "exponentialHistogram" || kind == "summary"
+}
+
+priv fn payload(mut b: Batch, move value: str) fails { Invalid } {
+    b.weight += value.len()+32
+    if b.weight > 67108864 { fail Invalid {} }
+    b.payloads.push(move value)
+}
+
+priv fn add(mut b: Batch, mut ids: Map<u64,u64>, header: str, kind: str, move attrs: str, time: u64, start: u64, value: u64, known_header: Option<u64> = .None) fails { Invalid } {
+    if (time == 0 && kind != "log" && kind != "profile") || time == std.u64.MAX { fail Invalid {} }
+    // Spans intern headers by name within a scope. Verify attributes and
+    // header text on a hash hit before sharing a series.
+    let key = std.hash.xxh64(attrs,known_header ?? (if kind == "int" { 1 } else { 0 }))
+    let series = ids.lookup(key) ?? b.series.len()
+    if series == b.series.len() || b.series[series] != attrs || (if known_header is .Some(h) { b.header_ids[series] != h } else { b.headers[b.header_ids[series]] != header }) {
+        series = b.series.len()
+        ids.insert(key, series)
+        b.has_payload.push(structured(kind))
+        if known_header is .Some(h) { b.header_ids.push(h) }
+        else {
+            let n = b.headers.len()
+            if n == 0 || b.headers[n-1] != header { b.headers.push(header.clone()) }
+            b.header_ids.push(b.headers.len()-1)
+        }
+
+        // Budget the expanded form even when many series share a resource.
+        b.weight += b.headers[b.header_ids[series]].len()+attrs.len()+48
+        b.series.push(move attrs)
+    }
+    b.weight += 32
+    if b.weight > 67108864 { fail Invalid {} }
+    b.rows.push(Point { series, time, start, value })
+}
+
+priv fn numbers(mut b: Batch, base: str, kind: str, points: Vec<opentelemetry.proto.metrics.v1.NumberDataPoint>) fails { Invalid } {
+    let ids = Map.new<u64,u64>()
+    let ints = "$base,\"type\":\"$kind.int\"}"
+    let doubles = "$base,\"type\":\"$kind.double\"}"
+    for p in points {
+        if p.flags != 0 || !p.exemplars.is_empty() {
+            let extra = exemplars(p.exemplars)?
+            b.weight += extra.len()+64
+            b.annotations.push(Annotation { row: b.rows.len(), flags: p.flags, exemplars: move extra, missing: p.value.is_none() })
+        }
+        let (suffix, bits) = match p.value {
+            .Some(.AsInt(v)) => ("int", v.cast_unsigned()),
+            .Some(.AsDouble(v)) => ("double", v.to_bits()),
+            .None if (p.flags & 1) != 0 => ("double", 0u64),
+            _ => { fail Invalid {} }
+        }
+        add(mut b, mut ids, if suffix == "int" { ints } else { doubles }, suffix, attributes(p.attributes)?, p.time_unix_nano, p.start_time_unix_nano, bits)?
+    }
+}
+
+priv fn resource_json(value: Option<opentelemetry.proto.resource.v1.Resource>, strings: [str] = []) -> str fails { Invalid } {
+    let resource = Vec.new<str>()
+    if value is .Some(r) {
+        if !r.attributes.is_empty() { resource.push("\"attributes\":${attributes(r.attributes,strings)?}") }
+        if r.dropped_attributes_count != 0 { resource.push("\"droppedAttributesCount\":${r.dropped_attributes_count}") }
+        if !r.entity_refs.is_empty() {
+            let refs = Vec.new<str>()
+            for ref in r.entity_refs {
+                refs.push("{\"schemaUrl\":${std.json.encode(ref.schema_url)},\"type\":${std.json.encode(ref.r#type)},\"idKeys\":${std.json.encode(ref.id_keys)},\"descriptionKeys\":${std.json.encode(ref.description_keys)}}")
+            }
+            resource.push("\"entityRefs\":[${std.text.join(refs, ",")}]")
+        }
+    }
+    std.text.join(resource,",")
+}
+
+priv fn context_json(resource: str, value: Option<opentelemetry.proto.common.v1.InstrumentationScope>, resource_url: str, scope_url: str, strings: [str] = []) -> str fails { Invalid } {
+    let fields = Vec.new<str>()
+    if value is .Some(s) {
+        if !s.name.is_empty() { fields.push("\"name\":${std.json.encode(s.name)}") }
+        if !s.version.is_empty() { fields.push("\"version\":${std.json.encode(s.version)}") }
+        if !s.attributes.is_empty() { fields.push("\"attributes\":${attributes(s.attributes,strings)?}") }
+        if s.dropped_attributes_count != 0 { fields.push("\"droppedAttributesCount\":${s.dropped_attributes_count}") }
+    }
+    "{\"resource\":{$resource},\"scope\":{${std.text.join(fields, ",")}},\"resourceSchema\":${std.json.encode(resource_url)},\"scopeSchema\":${std.json.encode(scope_url)}"
+}
+
+priv fn parse_batch(body: [u8]) -> Batch fails { Invalid, proto.Error } {
+    let req = opentelemetry.proto.collector.metrics.v1.ExportMetricsServiceRequest.decode(body, proto.Options {})?
+    let b = Batch {}
+    for rm in req.resource_metrics {
+        let resource = resource_json(rm.resource)?
+        for sm in rm.scope_metrics {
+            let context = context_json(resource,sm.r#scope,rm.schema_url,sm.schema_url)?
+            for m in sm.metrics {
+                if m.name.is_empty() { fail Invalid {} }
+                let base = "$context,\"name\":${std.json.encode(m.name)},\"unit\":${std.json.encode(m.unit)}"
+                if !m.description.is_empty() { base.push(",\"description\":${std.json.encode(m.description)}") }
+                if !m.metadata.is_empty() { base.push(",\"metadata\":${attributes(m.metadata)?}") }
+                match m.data {
+                    .Some(.Gauge(g)) => numbers(mut b, base, "gauge", g.data_points)?,
+                    .Some(.Sum(s)) => {
+                        base.push(",\"monotonic\":${s.is_monotonic},\"temporality\":${s.aggregation_temporality.to_i32()}")
+                        numbers(mut b, base, "sum", s.data_points)?
+                    },
+                    .Some(.Histogram(h)) => {
+                        base.push(",\"temporality\":${h.aggregation_temporality.to_i32()}")
+                        let ids = Map.new<u64,u64>()
+                        let header = "$base,\"type\":\"histogram\"}"
+                        for p in h.data_points {
+                            let index = b.payloads.len()
+                            add(mut b, mut ids, header, "histogram", attributes(p.attributes)?, p.time_unix_nano, p.start_time_unix_nano, index)?
+                            payload(mut b,histogram(p)?)?
+                        }
+                    },
+                    .Some(.ExponentialHistogram(h)) => {
+                        base.push(",\"temporality\":${h.aggregation_temporality.to_i32()}")
+                        let ids = Map.new<u64,u64>()
+                        let header = "$base,\"type\":\"exponentialHistogram\"}"
+                        for p in h.data_points {
+                            let index = b.payloads.len()
+                            add(mut b,mut ids,header,"exponentialHistogram",attributes(p.attributes)?,p.time_unix_nano,p.start_time_unix_nano,index)?
+                            payload(mut b,exponential(p)?)?
+                        }
+                    },
+                    .Some(.Summary(h)) => {
+                        let ids = Map.new<u64,u64>()
+                        let header = "$base,\"type\":\"summary\"}"
+                        for p in h.data_points {
+                            let index = b.payloads.len()
+                            add(mut b,mut ids,header,"summary",attributes(p.attributes)?,p.time_unix_nano,p.start_time_unix_nano,index)?
+                            payload(mut b,summary(p))?
+                        }
+                    },
+                    _ => { fail Invalid {} }
+                }
+            }
+        }
+    }
+    b
+}

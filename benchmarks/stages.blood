@@ -1,0 +1,42 @@
+namespace golden
+
+// Decode alone is a separate probe. parse_batch includes another decode.
+priv fn measure(body: [u8], format: u64, round: u64, turnover: u64)
+    needs { Native, std.sys.Clock, std.sys.Stdio } fails { Invalid, proto.Error, std.json.Bad, std.Malformed, std.sys.IoError } {
+    let start = std.sys.Clock.now()
+    let req = opentelemetry.proto.collector.metrics.v1.ExportMetricsServiceRequest.decode(body, proto.Options {})?
+    let decoded = std.sys.Clock.now()
+    if req.resource_metrics.len() != 1 { fail Invalid {} }
+    let batch = parse_batch(body)?
+    let parsed = std.sys.Clock.now()
+    if batch.rows.len() != 1536 { fail Invalid {} }
+    let data = store(batch,format)?
+    let encoded = std.sys.Clock.now()
+    let loaded = load(data,describe(batch.rows,1,format))?
+    let read = std.sys.Clock.now()
+    let result = ResultSet {}
+    select_points(loaded,Query { limit: 0, name: .Some("storage.duration") },mut result)?
+    let filtered = std.sys.Clock.now()
+    if result.count != 96 { fail Invalid {} }
+    std.sys.Stdio.write_out("$round,$turnover,$format,${decoded-start},${parsed-decoded},${encoded-parsed},${read-encoded},${filtered-read}\n")?
+}
+
+priv fn run() needs { Native, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { Invalid, proto.Error, std.json.Bad, std.Malformed, std.sys.IoError } {
+    if Native.init() == 0 { fail Invalid {} }
+    std.sys.Stdio.write_out("round,turnover,parquet,decode_ns,parse_ns,store_ns,load_ns,filter_ns\n")?
+    for i in 0..6 {
+        for k in 0..2 {
+            let body = std.sys.Fs.read("$k.pb")?
+            for f in 0..2 {
+                for j in 0..32 { measure(body,(i+f)%2,i+1,k)? }
+            }
+        }
+    }
+}
+
+pub fn main() {
+    provide { std.sys.Host, Native } {
+        let ok: Option<()> = try run()
+        if ok.is_none() { std.sys.Process.exit(1) }
+    }
+}

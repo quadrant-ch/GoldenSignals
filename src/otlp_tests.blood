@@ -1,0 +1,19 @@
+namespace golden
+
+test "decode an OTLP gauge with a negative integer" {
+    let body: Vec<u8> = [10,29,18,27,18,25,10,1,120,42,20,10,18,25,1,0,0,0,0,0,0,0,49,255,255,255,255,255,255,255,255]
+    let b = parse_batch(body)?
+    assert b.rows[0].value == std.u64.MAX
+    assert b.rows[0].time == 1
+}
+
+test "stored gauge can be queried through its dictionary" {
+    provide { Native } {
+        let body: Vec<u8> = [10,29,18,27,18,25,10,1,120,42,20,10,18,25,1,0,0,0,0,0,0,0,49,255,255,255,255,255,255,255,255]
+        let b = parse_batch(body)?
+        let data = store(b,0)?
+        let restored = load(data,describe(b.rows,1,0))?
+        assert restored.series == b.series
+        assert restored.rows[0].value == std.u64.MAX
+    }
+}

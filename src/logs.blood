@@ -1,0 +1,70 @@
+namespace golden
+
+priv fn parse_export(body: [u8], signal: Signal, index_logs: bool = false) -> Batch fails { Invalid, proto.Error } {
+    if signal == .Profiles { return parse_profiles(body)? }
+    if signal == .Metrics { return parse_batch(body)? }
+    if signal == .Traces { return parse_traces(body)? }
+    let req = opentelemetry.proto.collector.logs.v1.ExportLogsServiceRequest.decode(body,proto.Options {})?
+    let b = Batch {}
+    let keys = std.bytes.Bytes.new()
+    for rl in req.resource_logs {
+        let resource = resource_json(rl.resource)?
+        for sl in rl.scope_logs {
+            let context = context_json(resource,sl.r#scope,rl.schema_url,sl.schema_url)?
+            let head = "$context,\"type\":\"log\"}"
+            let ids = Map.new<u64,u64>()
+            for r in sl.log_records {
+                let severity = r.severity_number.to_i32()
+                if severity < 0 || severity > 24 { fail Invalid {} }
+                if (!r.trace_id.is_empty() && r.trace_id.len() != 16) || (!r.span_id.is_empty() && r.span_id.len() != 8) { fail Invalid {} }
+                // Store severity in the numeric start column. Time and
+                // severity counts can skip decoding the payload dictionary.
+                let t = if r.time_unix_nano != 0 { r.time_unix_nano } else { r.observed_time_unix_nano }
+                add(mut b,mut ids,head,"log",attributes(r.attributes)?,t,severity.to_u64(),b.payloads.len())?
+                if index_logs && !r.trace_id.is_empty() {
+                    keys.push_bytes(r.trace_id)
+                    b.weight += 16
+                }
+                let out = std.bytes.Bytes.new()
+                out.push_str("{\"body\":")
+                if r.body is .Some(v) { push_value(mut out,v) } else { out.push_str("null") }
+                if r.time_unix_nano == 0 { out.push_str(",\"timeUnixNano\":\"0\"") }
+                if r.observed_time_unix_nano != 0 { out.push_str(",\"observedTimeUnixNano\":\"${r.observed_time_unix_nano}\"") }
+                if !r.severity_text.is_empty() { out.push_str(",\"severityText\":"); std.json.push_str(mut out,r.severity_text) }
+                if !r.event_name.is_empty() { out.push_str(",\"eventName\":"); std.json.push_str(mut out,r.event_name) }
+                if !r.trace_id.is_empty() { out.push_str(",\"traceId\":\"${hex_id(r.trace_id)}\"") }
+                if !r.span_id.is_empty() { out.push_str(",\"spanId\":\"${hex_id(r.span_id)}\"") }
+                if r.flags != 0 { out.push_str(",\"flags\":${r.flags}") }
+                if r.dropped_attributes_count != 0 { out.push_str(",\"droppedAttributesCount\":${r.dropped_attributes_count}") }
+                out.push_str("}")
+                let .Ok(record) = try out.into_str() else { fail Invalid {} }
+                payload(mut b,move record)?
+            }
+        }
+    }
+    b.log_keys = keys.into_vec()
+    b
+}
+
+priv fn record_matches(record: str, q: Query) -> bool fails { std.json.Bad } {
+    let doc = std.json.Cursor.new(record)
+    if !q.trace_id.is_empty() {
+        if !record.contains(q.trace_id) { return false }
+        let .Some(id) = doc.opt_field("traceId")? else { return false }
+        if id.as_str()? != q.trace_id { return false }
+    }
+    if !q.span_id.is_empty() {
+        if !record.contains(q.span_id) { return false }
+        let .Some(id) = doc.opt_field("spanId")? else { return false }
+        if id.as_str()? != q.span_id { return false }
+    }
+    if q.status_code.is_some() && q.status_code != .Some(doc.field("status")?.field("code")?.as_u64()?) { return false }
+    if q.contains.is_empty() { return true }
+    // Reject plain-text misses before JSON decoding. Escaped strings
+    // still need a decoded comparison, including quotes and newlines.
+    if !record.contains(q.contains) && !record.contains("\\") { return false }
+    let body = doc.field("body")?
+    if body.raw()? == b"null" { return false }
+    let .Some(text) = body.opt_field("stringValue")? else { return false }
+    text.as_str()?.contains(q.contains)
+}

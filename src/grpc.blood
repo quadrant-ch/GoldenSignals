@@ -1,0 +1,86 @@
+namespace golden
+
+priv fn is_logs(call: grpc.ServerCall) -> bool {
+    call.path_eq("/opentelemetry.proto.collector.logs.v1.LogsService/Export")
+}
+
+priv fn is_traces(call: grpc.ServerCall) -> bool {
+    call.path_eq("/opentelemetry.proto.collector.trace.v1.TraceService/Export")
+}
+
+priv fn is_profiles(call: grpc.ServerCall) -> bool {
+    call.path_eq("/opentelemetry.proto.collector.profiles.v1development.ProfilesService/Export")
+}
+
+priv struct ExportRpc {
+    db: view Stores
+    pending: Map<u32,Vec<u8>> = Map.new<u32,Vec<u8>>()
+    bytes: u64 = 0
+}
+
+impl grpc.ServerHandler for ExportRpc {
+    fn start(mut h: Self, mut call: grpc.ServerCall) fails { grpc.Status } {
+        if !rpc_authorized(call,h.db.metrics.config.ingest_token) { fail grpc.Status.unauthenticated("bearer token required") }
+        if !is_logs(call) && !is_traces(call) && !is_profiles(call) && !call.path_eq("/opentelemetry.proto.collector.metrics.v1.MetricsService/Export") {
+            fail grpc.Status.new(.Unimplemented,"unknown method")
+        }
+    }
+    fn message(mut h: Self, mut call: grpc.ServerCall, payload: Vec<u8>) fails { grpc.Status } {
+        if h.pending.lookup(call.id()).is_some() { fail grpc.Status.new(.InvalidArgument,"expected one request") }
+        if payload.len() > 4194304 { fail grpc.Status.new(.ResourceExhausted,"export exceeds 4 MiB") }
+        if h.bytes+payload.len() > 8388608 { fail grpc.Status.new(.Unavailable,"busy") }
+        h.bytes += payload.len()
+        h.pending.insert(call.id(),payload.clone())
+    }
+    fn half_close(mut h: Self, mut call: grpc.ServerCall) fails { grpc.Status } {
+        let .Some(payload) = h.pending.remove(call.id()) else { fail grpc.Status.new(.InvalidArgument,"missing request") }
+        h.bytes -= payload.len()
+        let signal: Signal = if is_profiles(call) { .Profiles } else if is_logs(call) { .Logs } else if is_traces(call) { .Traces } else { .Metrics }
+        let batch: Option<Batch> = try parse_export(payload,signal,!h.db.logs.config.remote.is_empty())
+        let .Some(b) = batch else { fail grpc.Status.new(.InvalidArgument,"invalid export") }
+        if !b.rows.is_empty() {
+            let ok = if signal == .Profiles { enqueue(h.db.profiles,move payload,move b,0,0) }
+                     else if signal == .Traces { enqueue(h.db.traces,move payload,move b,0,0) }
+                     else if signal == .Logs { enqueue(h.db.logs,move payload,move b,0,0) }
+                     else { enqueue(h.db.metrics,move payload,move b,0,0) }
+            if !ok { fail grpc.Status.new(.Unavailable,"storage unavailable") }
+        }
+        call.send_message([])?
+        call.finish(grpc.Status.ok())
+    }
+    fn cancel(mut h: Self, mut call: grpc.ServerCall, _cause: grpc.CancelCause) {
+        if h.pending.remove(call.id()) is .Some(v) { h.bytes -= v.len() }
+    }
+}
+
+priv fn rpc_worker(db: Stores, listener: std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    std.sys.Poll.register(mut poll,listener.borrow().raw_fd(),std.sys.Token { raw: 1 },std.sys.Interest.of(.Readable))?
+    let events = Vec.new<std.sys.PollEvent>()
+    while !std.tasks.scope_cancelled() {
+        if std.sys.Poll.wait(mut poll,mut events,.Some(250000000))? == 0 { continue }
+        let .Ok(fd) = try std.sys.Net.accept(listener) else { continue }
+        let .Ok(socket) = try http.H2Socket.accept(move fd,http.H2Config.streaming()) else { continue }
+        let conn = grpc.ServerConnection.new(move socket,ExportRpc { db })
+        defer conn.close()
+        while !conn.is_closed() && !std.tasks.scope_cancelled() { conn.poll(std.sys.Clock.now()+1000000000) }
+    }
+}
+
+priv fn serve_rpc(db: Stores, port: u16, signals: std.sys.SignalWatcher, http_port: u16) needs { std.sys.Stdio, std.sys.Signals, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = http.listen_on(http.LOOPBACK,port)?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener,true)?
+    scope {
+        // Limit simultaneous connections and the number of batches waiting
+        // for durable replies. Each worker owns one HTTP/2 connection.
+        let workers = Vec.new_linear<std.tasks.Task<(),std.sys.IoError>>()
+        for i in 0..8 {
+            let worker = fork { rpc_worker(db,listener)? }
+            workers.push_linear(move worker)
+        }
+        defer { for worker in move workers { std.tasks.Task.cancel(move worker) } }
+        await_stop(signals,http_port)?
+    }
+}

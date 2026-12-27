@@ -1,0 +1,536 @@
+namespace golden
+
+@derive(std.Json, Copy)
+priv struct Summary {
+    count: u64
+    sum: f64
+    min: f64
+    max: f64
+    last: u64
+    final_bits: Option<u64> = .None
+}
+
+@derive(std.Json, Copy)
+priv struct Reduced {
+    step: u64
+    count: u64
+    checksum: u64
+}
+
+@derive(Copy, Eq)
+priv enum Fold { Keep, Gauge, Counter, Delta, Snapshot, Buckets }
+
+priv fn reduction(h: str) -> Fold fails { std.json.Bad } {
+    let doc = std.json.Cursor.new(h)
+    let k = doc.field("type")?.as_str()?
+    if k.starts_with("gauge.") { return .Gauge }
+    if k.starts_with("sum.") && doc.field("monotonic")?.as_bool()? {
+        let t = doc.field("temporality")?.as_u64()?
+        if t == 2 { return .Counter }
+        if t == 1 { return .Delta }
+    }
+    if k == "histogram" || k == "exponentialHistogram" {
+        let t = doc.field("temporality")?.as_u64()?
+        if t == 2 { return .Snapshot }
+        if t == 1 { return .Buckets }
+    }
+    .Keep
+}
+
+// Merge only compatible deltas. Retain distinct layouts, exemplars and
+// flagged data unchanged. The result serves percentile queries.
+priv struct Counts {
+    bounds: str
+    split: u64 = 0
+    negative: i64 = 0
+    positive: i64 = 0
+    sum: Option<f64> = .None
+    min: Option<f64> = .None
+    max: Option<f64> = .None
+    values: Vec<u64> = []
+    total: u64 = 0
+}
+
+priv fn append_counts(mut result: Counts, doc: std.json.Cursor) -> bool fails { Invalid, std.json.Bad } {
+    let .Some(buckets) = doc.opt_field("bucketCounts")? else { return false }
+    while buckets.next_elem()? is .Some(n) {
+        let count = number(n.as_str()?)?
+        if count > std.u64.MAX-result.total { return false }
+        result.total += count
+        result.values.push(count)
+    }
+    true
+}
+
+priv fn counts(data: str) -> Option<Counts> fails { Invalid, std.json.Bad } {
+    let doc = std.json.Cursor.new(data)
+    let result = Counts { bounds: "" }
+    if doc.opt_field("scale")? is .Some(scale) {
+        let threshold = doc.field("zeroThreshold")?.as_f64()?
+        result.bounds = "\"scale\":${scale.as_i64()?},\"zeroThreshold\":${decimal(threshold)}"
+        result.total = number(doc.field("zeroCount")?.as_str()?)?
+        result.values.push(result.total)
+        for side in ["negative","positive"] {
+            if doc.opt_field(side)? is .Some(v) {
+                let off = v.field("offset")?.as_i64()?
+                if side == "negative" { result.negative = off } else { result.positive = off }
+                if !append_counts(mut result,v)? { return .None }
+            }
+            if side == "negative" { result.split = result.values.len() }
+        }
+    } else {
+        let .Some(bounds) = doc.opt_field("explicitBounds")? else { return .None }
+        result.bounds = std.text.from_utf8_slice(bounds.raw()?) ?? ""
+        if !append_counts(mut result,doc)? { return .None }
+    }
+    if doc.opt_field("sum")? is .Some(v) { let .Ok(x) = try v.as_f64() else { return .None }; result.sum = .Some(x) }
+    if doc.opt_field("min")? is .Some(v) { let .Ok(x) = try v.as_f64() else { return .None }; result.min = .Some(x) }
+    if doc.opt_field("max")? is .Some(v) { let .Ok(x) = try v.as_f64() else { return .None }; result.max = .Some(x) }
+    if result.total != number(doc.field("count")?.as_str()?)? { return .None }
+    .Some(move result)
+}
+
+priv fn combine_counts(mut active: Map<u64,Counts>, slot: u64, left: str, right: str) -> bool fails { Invalid, std.json.Bad } {
+    let .Some(next) = counts(right)? else { return false }
+    let prior = active.remove(slot)
+    let merged = prior.is_some()
+    if prior.is_none() { prior = counts(left)? }
+    let .Some(sum) = move prior else { return false }
+    let ok = sum.split == next.split && sum.positive == next.positive && sum.negative == next.negative && sum.bounds == next.bounds && sum.values.len() == next.values.len() && sum.total <= std.u64.MAX-next.total
+    if sum.sum.is_some() != next.sum.is_some() || sum.min.is_some() != next.min.is_some() || sum.max.is_some() != next.max.is_some() { ok = false }
+    let total = (sum.sum ?? 0.0)+(next.sum ?? 0.0)
+    if !total.is_finite() { ok = false }
+    if ok {
+        if sum.sum.is_some() { sum.sum = .Some(total) }
+        if (next.min ?? 0.0) < (sum.min ?? 0.0) { sum.min = next.min }
+        if (next.max ?? 0.0) > (sum.max ?? 0.0) { sum.max = next.max }
+        sum.total += next.total
+        for i in 0..next.values.len() { sum.values[i] += next.values[i] }
+    }
+    if ok || merged { active.insert(slot,move sum) }
+    ok
+}
+
+// Keep counter endpoints for reset-aware rates. Never combine across a
+// reset, annotation, gap in delta coverage or out-of-order timestamp.
+priv fn fold(mut b: Batch, step: u64) -> bool fails { Invalid, std.json.Bad } {
+    let kinds = Vec.new<Fold>()
+    let ints = Vec.new<bool>()
+    let structured_headers = Vec.new<bool>()
+    for header in b.headers {
+        kinds.push(reduction(header)?)
+        let kind = std.json.Cursor.new(header).field("type")?.as_str()?
+        ints.push(kind.ends_with(".int"))
+        structured_headers.push(structured(kind))
+    }
+    let prior = Vec.filled<u64>(b.series.len(),std.u64.MAX)
+    let notes = std.mem.replace(mut b.annotations,[])
+    let rows = std.mem.replace(mut b.rows,[])
+    let active = Map.new<u64,Counts>()
+    let stats = Vec.new<Summary>()
+    let a: u64 = 0
+    for i in 0..rows.len() {
+        let p = rows[i]
+        if p.series >= prior.len() { fail Invalid {} }
+        let h = b.header_ids[p.series]
+        let kind = kinds[h]
+        let hist = kind == .Snapshot || kind == .Buckets
+        if hist {
+            if p.value >= b.payloads.len() { fail Invalid {} }
+            let data = b.payloads[p.value]
+            if data.contains("\"flags\":") || data.contains("\"exemplars\":") { kind = .Keep }
+        }
+        if a < notes.len() && notes[a].row == i {
+            notes[a].row = b.rows.len()
+            a += 1
+            kind = .Keep
+        }
+        let x = if hist { 0.0 } else if ints[h] { p.value.cast_signed().to_f64() } else { std.f64.from_bits(p.value) }
+        if !x.is_finite() || (kind != .Gauge && (x < 0.0 || p.start >= p.time || (p.start == 0 && !hist))) { kind = .Keep }
+        let j = prior[p.series]
+        if kinds[h] != .Gauge { prior[p.series] = std.u64.MAX }
+        if kind != .Keep {
+            let delta = kind == .Delta || kind == .Buckets
+            if j != std.u64.MAX && b.rows[j].time/step == p.time/step && (stats[j].sum+x).is_finite() {
+                let ok = kind == .Gauge || (p.time > stats[j].last && (if delta { p.start == stats[j].last } else { p.start == b.rows[j].start }))
+                if ok && kind == .Counter {
+                    ok = if ints[h] { p.value >= (stats[j].final_bits ?? b.rows[j].value) } else { x >= stats[j].max }
+                }
+                if ok && kind == .Buckets {
+                    let pos = b.rows[j].value
+                    ok = combine_counts(mut active,pos,b.payloads[pos],b.payloads[p.value])?
+                }
+                if ok {
+                    if kind == .Snapshot { b.rows[j].value = p.value }
+                    if kind == .Counter { stats[j].final_bits = .Some(p.value) }
+                    stats[j].count += 1
+                    stats[j].sum += x
+                    if x < stats[j].min { stats[j].min = x }
+                    if x > stats[j].max { stats[j].max = x }
+                    stats[j].last = std.num.max(stats[j].last,p.time)
+                    b.rows[j].time = std.num.min(b.rows[j].time,p.time)
+                    prior[p.series] = j
+                    continue
+                }
+            }
+            prior[p.series] = b.rows.len()
+        }
+        stats.push(Summary { count: 1, sum: x, min: x, max: x, last: p.time })
+        b.rows.push(p)
+    }
+    if b.rows.len() == rows.len() { b.annotations = move notes; return false }
+    let payloads = std.mem.replace(mut b.payloads,[])
+    for p in mut b.rows {
+        if structured_headers[b.header_ids[p.series]] {
+            if p.value >= payloads.len() { fail Invalid {} }
+            if active.remove(p.value) is .Some(sum) {
+                let values = Vec.with_capacity<str>(sum.values.len())
+                for v in sum.values { values.push("$v") }
+                let extra = ""
+                if sum.sum is .Some(v) { extra.push(",\"sum\":${decimal(v)}") }
+                if sum.min is .Some(v) { extra.push(",\"min\":${decimal(v)}") }
+                if sum.max is .Some(v) { extra.push(",\"max\":${decimal(v)}") }
+                if p.start > 0 { extra.push(",\"startTimeUnixNano\":\"${p.start}\"") }
+                let layout = if sum.split == 0 {
+                    "\"bucketCounts\":${count_array(values)},\"explicitBounds\":${sum.bounds}"
+                } else {
+                    let neg = count_array(values[1..sum.split])
+                    let pos = count_array(values[sum.split..])
+                    "${sum.bounds},\"zeroCount\":\"${values[0]}\",\"negative\":{\"offset\":${sum.negative},\"bucketCounts\":$neg},\"positive\":{\"offset\":${sum.positive},\"bucketCounts\":$pos}"
+                }
+                b.payloads.push("{\"count\":\"${sum.total}\"$extra,$layout}")
+            } else { b.payloads.push(std.mem.replace(mut payloads[p.value],"")) }
+            p.value = b.payloads.len()-1
+        }
+    }
+    // A WAL merge can leave unused headers from later exports of the
+    // same series. Keep only referenced descriptors in the shorter file.
+    let headers = std.mem.replace(mut b.headers,[])
+    let remap = Vec.filled<u64>(headers.len(),std.u64.MAX)
+    for h in mut b.header_ids {
+        if remap[h] == std.u64.MAX {
+            remap[h] = b.headers.len()
+            b.headers.push(headers[h].clone())
+        }
+        h = remap[h]
+    }
+    a = 0
+    for i in 0..stats.len() {
+        if stats[i].count > 1 {
+            b.annotations.push(Annotation { row: i, flags: 0, exemplars: "", missing: false, summary: .Some(stats[i]) })
+        } else if a < notes.len() && notes[a].row == i {
+            b.annotations.push(notes[a].clone())
+            a += 1
+        }
+    }
+    true
+}
+
+@derive(Copy) priv struct Policy { after: u64 = 0, step: u64 = 0 }
+
+priv fn policy(values: Map<str,str>, prefix: str) -> Policy needs { std.sys.Env } fails { Invalid } {
+    let step = number(option(values,"${prefix}_STEP_SECONDS","0"))?
+    let after = number(option(values,"${prefix}_RAW_SECONDS","0"))?
+    if step > std.u64.MAX/1000000000 || (step == 0 && after > 0) { fail Invalid {} }
+    Policy { after, step: step*1000000000 }
+}
+
+priv fn local_suffix(m: Manifest) -> str {
+    if m.local_roll.is_some() || m.replaces.is_some() { "roll" } else { "seg" }
+}
+
+priv fn maintenance_enabled(c: Config) -> bool {
+    c.fan > 1 || c.local_policy.step > 0 || c.remote_policy.step > 0 || c.retention > 0
+}
+
+priv fn locate(cat: Catalog, id: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = cat.entries.len()
+    while lo < hi {
+        let mid = lo+(hi-lo)/2
+        if cat.entries[mid].id < id { lo = mid+1 } else { hi = mid }
+    }
+    lo
+}
+
+// One maintenance task owns the replacement files. Pin just its source
+// against eviction. Compression and network calls never hold the catalog.
+priv fn candidate(db: Engine, mut cursor: u64, task: u64) -> Option<Entry> needs { std.sys.Clock } {
+    let .Ok(cat) = try db.state.recv() else { return .None }
+    defer restore(db,move cat)
+    let c = db.config
+    let age = if task == 0 { c.retention } else if task == 1 { c.remote_policy.after } else { c.local_policy.after }
+    let t = now()
+    if task != 2 { cursor = std.num.max(cursor,cat.floor+1) }
+    let begin = locate(cat,cursor)
+    for i in begin..std.num.min(begin+128,cat.entries.len()) {
+        let e = cat.entries[i]
+        let .Some(m) = e.manifest else { break }
+        if !c.remote.is_empty() && e.id > cat.head { break }
+        let sealed = m.sealed ?? e.sealed
+        if sealed != 0 && (t < sealed || t-sealed < age) { break }
+        if (task == 1 && m.remote_roll.is_some()) || (task == 2 && (e.size == 0 || m.local_roll.is_some() || m.replaces.is_some())) {
+            cursor = e.id+1
+            continue
+        }
+        if sealed == 0 {
+            // Legacy remote-only segments have no reliable seal time.
+            if task == 0 { break }
+            cursor = e.id+1
+            continue
+        }
+        if task == 2 && c.fan > 1 {
+            if i+c.fan > cat.entries.len()-cat.pending { break }
+            let tail = cat.entries[i+c.fan-1].sealed
+            if t < tail || t-tail < age { break }
+        }
+        cat.busy = e.id
+        return .Some(e.clone())
+    }
+    .None
+}
+
+priv fn remove_object(c: Config, key: str) -> bool needs { Native } {
+    (try consume(Native.request("${c.remote}/$key",3,b"",10000))).is_ok()
+}
+
+// A durable cleanup intent makes failed DELETE requests retryable after
+// restart. Check the committed pointer before removing the old object.
+priv fn cleanup(db: Engine) -> bool needs { std.sys.Fs, Native, std.sys.Clock } fails { std.sys.IoError, std.Malformed, Invalid } {
+    let c = db.config
+    if !std.sys.Fs.exists("${c.root}/cleanup")? { return true }
+    let parts = std.sys.Fs.read_text("${c.root}/cleanup")?.split(":")
+    if parts.len() != 1 && parts.len() != 3 { fail Invalid {} }
+    let first = number(parts[0])?
+    let id = if parts.len() > 1 { number(parts[1])? } else { first }
+    let rolled = if parts.len() == 3 { number(parts[2])? } else { 0u64 }
+    if first == 0 || id < first || id-first >= 32 || id == std.u64.MAX { fail Invalid {} }
+    let (floor,head,replaced) = {
+        let .Ok(cat) = try db.state.recv() else { return false }
+        defer restore(db,move cat)
+        let i = locate(cat,id)
+        let replaced = false
+        if i < cat.entries.len() && cat.entries[i].id == id {
+            if cat.entries[i].manifest is .Some(m) { replaced = m.remote_roll.is_some() }
+        }
+        (cat.floor,cat.head,replaced)
+    }
+    let retired = id <= floor
+    if !retired && parts.len() == 3 {
+        // A crash or lost PUT reply can leave S3 ahead of the local
+        // marker. Resolve the remote commit before clearing its journal.
+        if first != floor+1 || id > head { fail Invalid {} }
+        let committed = number(std.text.from_utf8_slice(get(c,"FLOOR")?)?)?
+        if committed == id {
+            if !install_floor(db,first,id)? { return false }
+            retired = true
+        } else if committed != floor { fail Invalid {} }
+    }
+    if retired {
+        // Retirement already waited out the old snapshot. A new scan
+        // cannot reference this remote prefix.
+        for n in first..=id {
+            // A completed rollup already removed its raw object.
+            if (rolled & (1u64 << (n-first))) == 0 && !remove_object(c,"$n.seg") { return false }
+            if !remove_object(c,"$n.roll") || !remove_object(c,"$n.json") { return false }
+        }
+    } else if replaced && parts.len() == 1 {
+        while scan_active(db.scanning) {
+            if std.tasks.scope_cancelled() { return false }
+            std.sys.Clock.sleep(std.time.Duration { ns: 2000000 })
+        }
+        if !remove_object(c,"$id.seg") { return false }
+        // An S3-only restore can see the new manifest before this DELETE.
+        // Skip a future duplicate only when this process saw it succeed.
+        let .Ok(cat) = try db.state.recv() else { return false }
+        defer restore(db,move cat)
+        let index = locate(cat,id)
+        if index < cat.entries.len() && cat.entries[index].id == id { cat.entries[index].raw_removed = true }
+    }
+    drop(c,"cleanup")?
+    true
+}
+
+priv fn retire(db: Engine, e: Entry) -> bool needs { std.sys.Fs, Native, std.sys.Clock } fails { std.sys.IoError } {
+    let c = db.config
+    // Publish one watermark for a bounded contiguous run. Each member
+    // must already be published and independently past its seal deadline.
+    let first = e.id
+    let id = first-1
+    let rolled: u64 = 0
+    {
+        let .Ok(cat) = try db.state.recv() else { return false }
+        defer restore(db,move cat)
+        if first != cat.floor+1 { return false }
+        let begin = locate(cat,first)
+        let t = now()
+        for i in begin..std.num.min(begin+32,cat.entries.len()) {
+            let next = cat.entries[i]
+            if next.id != first+(i-begin) || next.id > cat.head { break }
+            let .Some(m) = next.manifest else { break }
+            let sealed = m.sealed ?? next.sealed
+            if sealed == 0 || t < sealed || t-sealed < c.retention { break }
+            if next.raw_removed { rolled = rolled | (1u64 << (i-begin)) }
+            id = next.id
+        }
+    }
+    if id < first { return false }
+    std.sys.Fs.write("${c.root}/cleanup",std.bytes.of_str("$first:$id:$rolled"))?
+    if !upload(c,"FLOOR","$id") { return false }
+    install_floor(db,first,id)?
+}
+
+priv fn install_floor(db: Engine, first: u64, id: u64) -> bool
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let c = db.config
+    std.sys.Fs.write("${c.root}/floor",std.bytes.of_str("$id"))?
+    let removed = Vec.new<u64>()
+    loop {
+        let .Ok(cat) = try db.state.recv() else { return false }
+        if !scan_active(db.scanning) {
+            defer restore(db,move cat)
+            let begin = locate(cat,first)
+            for i in begin..begin+(id-first+1) {
+                if cat.entries[i].size == 0 {
+                    let released = filter_size(cat.entries[i]); cat.index_bytes -= released
+                    cat.used -= cat.entries[i].meta
+                    removed.push(cat.entries[i].id)
+                }
+            }
+            if !removed.is_empty() { cat.entries.retain { item => item.id > id || item.size > 0 } }
+            cat.floor = id
+            break
+        }
+        restore(db,move cat)
+        if std.tasks.scope_cancelled() { return false }
+        std.sys.Clock.sleep(std.time.Duration { ns: 2000000 })
+    }
+    // The durable floor also lets recovery discard any leftover manifests.
+    for n in removed { std.sys.Fs.remove("${c.root}/$n.json")? }
+    if !removed.is_empty() { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(c.root))? }
+    true
+}
+
+priv fn compact(db: Engine, e: Entry, remote: bool) -> bool
+    needs { std.sys.Fs, Native, std.sys.Clock } fails { Invalid, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let c = db.config
+    let id = e.id
+    let key = "${c.root}/$id"
+    let .Some(m) = e.manifest.clone() else { fail Invalid {} }
+    let step = if remote { c.remote_policy.step } else { c.local_policy.step }
+    // Bound temporary per-row state even for unusually large exports.
+    if m.count > 131072 { return true }
+    let data = if remote && (e.size == 0 || m.local_roll.is_some()) { get(c,"$id.seg")? }
+               else { std.sys.Fs.read("$key.seg")? }
+    if m.checksum is .Some(hash) {
+        if std.hash.xxh64(data,m.count) != hash { fail Invalid {} }
+    }
+    let batch = load(data,m)?
+    if !fold(mut batch,step)? { return true }
+    let bytes = store(batch,m.format)?
+    if bytes.len() >= data.len() { return true }
+    let n = batch.rows.len()
+    let r = Reduced { step, count: n, checksum: std.hash.xxh64(bytes,n) }
+    if m.sealed.is_none() { m.sealed = .Some(e.sealed) }
+    if remote {
+        m.remote_roll = .Some(r)
+        let published = m.clone()
+        published.local_roll = .None
+        std.sys.Fs.write("${c.root}/cleanup",std.bytes.of_str("$id"))?
+        if !upload(c,"$id.roll",bytes) || !upload(c,"$id.json",std.json.encode(published)) { return false }
+    } else {
+        m.local_roll = .Some(r)
+        {
+            let .Ok(cat) = try db.state.recv() else { return false }
+            defer restore(db,move cat)
+            if !reserve(db,mut cat,bytes.len()) { return false }
+            cat.reserved = bytes.len()
+        }
+        std.sys.Fs.write("$key.roll",bytes)?
+    }
+    let meta = std.bytes.of_str(std.json.encode(m))
+    std.sys.Fs.write("$key.json",meta)?
+    {
+        let .Ok(cat) = try db.state.recv() else { return false }
+        defer restore(db,move cat)
+        let i = locate(cat,id)
+        cat.entries[i].manifest = .Some(m)
+        cat.entries[i].meta = meta.len()
+        cat.used = cat.used-e.meta+meta.len()
+        if !remote {
+            cat.entries[i].size = bytes.len()
+            cat.used = cat.used-e.size+bytes.len()
+        }
+        cat.compacted += 1
+    }
+    if !remote {
+        while scan_active(db.scanning) {
+            if std.tasks.scope_cancelled() { return true }
+            std.sys.Clock.sleep(std.time.Duration { ns: 2000000 })
+        }
+        drop(c,"$id.seg")?
+    }
+    true
+}
+
+priv fn maintain(db: Engine) needs { std.sys.Fs, Native, std.sys.Clock } {
+    let c = db.config
+    let cursors = [1u64,1u64,1u64]
+    let retry = [0u64,0u64,0u64]
+    let due = [0u64,0u64,0u64]
+    while !std.tasks.scope_cancelled() {
+        if !c.remote.is_empty() && !(cleanup(db) ?? false) {
+            std.sys.Clock.sleep(std.time.Duration { ns: 1000000000 })
+            continue
+        }
+        if !maintenance_enabled(c) { return }
+        let progress = false
+        let changed_remote = false
+        for task in 0..3 {
+            if task == 1 && changed_remote { continue }
+            if (task == 0 && c.retention == 0) || (task == 1 && c.remote_policy.step == 0) ||
+               (task == 2 && c.local_policy.step == 0 && c.fan == 1) { continue }
+            let .Some(e) = candidate(db,mut cursors[task],task) else {
+                if retry[task] != 0 && now() >= due[task] {
+                    cursors[task] = retry[task]
+                    retry[task] = 0
+                }
+                continue
+            }
+            let ok = if task == 0 { retire(db,e) ?? false } else if task == 2 && c.fan > 1 {
+                compact_group(db,e.id) ?? false
+            } else { compact(db,e,task == 1) ?? false }
+            let .Ok(cat) = try db.state.recv() else { return }
+            cat.busy = 0
+            cat.reserved = 0
+            if !ok { cat.maintenance_errors += 1 }
+            restore(db,move cat)
+            // Retirement must preserve a contiguous floor. Independent
+            // rollups may pass an unreadable segment and retry it later.
+            if !ok && (task == 0 || (task == 2 && c.fan > 1)) { break }
+            if !ok && retry[task] == 0 {
+                retry[task] = e.id
+                due[task] = now()+5
+            }
+            cursors[task] = e.id+1
+            progress = true
+            if task != 2 { changed_remote = true }
+        }
+        if !progress {
+            // Local stores have no publisher. Reuse the seal notification so
+            // a ready group can start without polling the filesystem.
+            if c.remote.is_empty() { let _ = db.publish.recv_timeout(1000000000) }
+            else { std.sys.Clock.sleep(std.time.Duration { ns: 250000000 }) }
+        }
+    }
+}
+
+priv fn count_array(values: [str]) -> str {
+    let text = "["
+    for i in 0..values.len() {
+        if i > 0 { text.push(",") }
+        text.push("\"${values[i]}\"")
+    }
+    text.push("]")
+    text
+}

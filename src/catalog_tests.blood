@@ -1,0 +1,32 @@
+namespace golden
+
+test "catalog includes boundary timestamps and skips unrelated windows" {
+    let rows = [Point { series: 1, time: 101, value: 1 }, Point { series: 0, time: 100, value: 2 }]
+    let m = describe(rows, 9, 1)
+    assert m.first == 100
+    assert m.last == 101
+    assert overlaps(m, 101, 102)
+    assert !overlaps(m, 90, 100)
+    assert !overlaps(m, 102, 103)
+}
+
+test "an unpublished segment cannot be evicted under pressure" {
+    assert !evictable(5, 4, 10, 100, 50, 10, 5, true)
+    assert evictable(4, 4, 10, 100, 50, 10, 5, true)
+    assert !evictable(4, 4, 90, 100, 50, 10, 15, true)
+    assert !evictable(4, 0, 90, 100, 50, 10, 5, false)
+}
+
+test "WAL segment restart rejects a missing unpublished predecessor in S3 mode" {
+    provide { std.sys.Host, Native } {
+        let temp = std.r#test.TempDir.with_prefix("gs-catalog")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path().clone()
+        std.sys.Fs.write("$root/mode",std.bytes.of_str("https://s3.example.com/data"))?
+        std.sys.Fs.write("$root/published",b"0")?
+        std.sys.Fs.write("$root/2.wal",b"data")?
+        let c = Config { root, remote: "https://s3.example.com/data", format: 0, window: 50, budget: 100 }
+        let result: Option<Catalog> = try recover(c)
+        assert result.is_none()
+    }
+}

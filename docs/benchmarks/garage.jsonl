@@ -1,0 +1,2 @@
+{"workload": "stable", "points": 32768, "published_ms": 114.095, "segments": 5, "objects": 11, "bytes": 45928, "fresh_ms": 17.771, "remote_ms": 2.788, "hist_ms": 3.724, "missing": [1]}
+{"workload": "turnover", "points": 32768, "published_ms": 129.646, "segments": 7, "objects": 15, "bytes": 231360, "fresh_ms": 22.084, "remote_ms": 3.646, "hist_ms": 26.369, "missing": [1]}

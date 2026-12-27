@@ -1,0 +1,612 @@
+namespace golden
+
+priv struct Filter { key: str, value: str }
+
+priv struct Query {
+    signal: Signal = .Metrics
+    status_code: Option<u64> = .None
+    minimum: u64 = 0
+    contains: str = ""
+    correlate: bool = false
+    span_id: str = ""
+    span_bytes: Vec<u8> = []
+    trace_id: str = ""
+    trace_bytes: Vec<u8> = []
+    name: Option<str> = .None
+    start: u64 = 0
+    end: u64 = std.u64.MAX
+    limit: u64 = 100
+    op: str = "raw"
+    filters: Vec<Filter> = []
+    group: str = ""
+    step: u64 = 0
+    percentile: u64 = 0
+    page: bool = false
+    cursor: Vec<u64> = []
+}
+
+priv fn query_args(body: [u8]) -> Query fails { std.json.Bad, Invalid } {
+    if body.len() > 16384 { fail Invalid {} }
+    let q = Query {}
+    let doc = std.json.Cursor.new(body)
+    let seen = Map.new<str,bool>()
+    while doc.next_field()? is .Some(field) {
+        let key = std.json.key_str(field.key_raw)?
+        if seen.lookup(key).is_some() { fail Invalid {} }
+        seen.insert(key.clone(),true)
+        if key == "signal" {
+            let signal = field.value.as_str()?
+            q.correlate = signal == "correlate"
+            q.signal = match signal {
+                "metrics" => .Metrics,
+                "logs" => .Logs,
+                "traces" | "correlate" => .Traces,
+                "profiles" => .Profiles,
+                _ => { fail Invalid {} }
+            }
+        }
+        else if key == "status_code" {
+            let code = field.value.as_u64()?
+            if code > 2 { fail Invalid {} }
+            q.status_code = .Some(code)
+        }
+        else if key == "min_duration_ns" || key == "min_severity" { q.minimum = field.value.as_u64()? }
+        else if key == "contains" { q.contains = field.value.as_str()? }
+        else if key == "span_id" {
+            let .Ok(id) = try std.enc.hex_decode_vec(field.value.as_str()?) else { fail Invalid {} }
+            if id.len() != 8 { fail Invalid {} }
+            q.span_id = hex_id(id)
+            q.span_bytes = move id
+        }
+        else if key == "trace_id" {
+            let .Ok(id) = try std.enc.hex_decode_vec(field.value.as_str()?) else { fail Invalid {} }
+            if id.len() != 16 { fail Invalid {} }
+            q.trace_id = hex_id(id)
+            q.trace_bytes = move id
+        }
+        else if key == "name" { q.name = .Some(field.value.as_str()?) }
+        else if key == "start" { q.start = field.value.as_u64()? }
+        else if key == "end" { q.end = field.value.as_u64()? }
+        else if key == "limit" { q.limit = field.value.as_u64()? }
+        else if key == "op" { q.op = field.value.as_str()? }
+        else if key == "group_by" { q.group = field.value.as_str()? }
+        else if key == "step" { q.step = field.value.as_u64()? }
+        else if key == "page" { q.page = field.value.as_bool()? }
+        else if key == "cursor" { q.cursor = std.json.decode_bytes<Vec<u64>>(field.value.raw()?)? }
+        else if key == "where" {
+            let filters = field.value
+            while filters.next_field()? is .Some(f) {
+                if q.filters.len() >= 16 { fail Invalid {} }
+                let key = std.json.key_str(f.key_raw)?
+                for prior in q.filters {
+                    if prior.key == key { fail Invalid {} }
+                }
+                q.filters.push(Filter { key: move key, value: f.value.as_str()? })
+            }
+        } else { fail Invalid {} }
+    }
+    if !doc.at_end() || q.limit > 10000 || q.start > q.end { fail Invalid {} }
+    if q.correlate && (q.trace_id.is_empty() || q.page || q.name.is_some() || q.status_code.is_some() || seen.lookup("min_duration_ns").is_some()) { fail Invalid {} }
+    if !q.span_id.is_empty() && q.signal != .Traces && q.signal != .Logs { fail Invalid {} }
+    if q.signal != .Metrics && q.op != "raw" { fail Invalid {} }
+    if (q.signal == .Metrics || q.signal == .Profiles) && seen.lookup("trace_id").is_some() { fail Invalid {} }
+    if q.signal == .Logs {
+        if q.name.is_some() || q.minimum > 24 { fail Invalid {} }
+    } else if seen.lookup("min_severity").is_some() || seen.lookup("contains").is_some() { fail Invalid {} }
+    if q.signal != .Traces && (q.status_code.is_some() || seen.lookup("min_duration_ns").is_some()) { fail Invalid {} }
+    if seen.lookup("step").is_some() && q.step == 0 { fail Invalid {} }
+    if seen.lookup("group_by").is_some() && q.group.is_empty() { fail Invalid {} }
+    if q.page && seen.lookup("limit").is_none() { q.limit = 1000 }
+    if q.page && (q.limit == 0 || q.op != "raw") { fail Invalid {} }
+    if !q.cursor.is_empty() && (!q.page || (q.cursor.len() != 4 && q.cursor.len() != 5) || q.cursor[0] == 0 || q.cursor[0] > q.cursor[2]) { fail Invalid {} }
+    if q.op == "raw" || q.op == "metrics" || q.op == "attributes" {
+        if !q.group.is_empty() || q.step != 0 { fail Invalid {} }
+    } else {
+        if q.name.is_none() { fail Invalid {} }
+        if q.op.starts_with("p") {
+            q.percentile = number(q.op[1..])?
+            if q.percentile == 0 || q.percentile > 100 { fail Invalid {} }
+        } else if q.op != "sum" && q.op != "min" && q.op != "max" && q.op != "avg" && q.op != "rate" { fail Invalid {} }
+    }
+    q
+}
+
+priv struct ResultSet {
+    dictionaries: Vec<str> = []
+    resolution: u64 = 0
+    detail_lost: bool = false
+    count: u64 = 0
+    rows: Vec<str> = []
+    missing: Vec<u64> = []
+    error: str = ""
+    bytes: u64 = 0
+    rate_ids: Vec<Map<str,u64>> = []
+    rates: Vec<Rate> = []
+    headers: Map<str,u64> = Map.new<str,u64>()
+    ids: Map<str,u64> = Map.new<str,u64>()
+    cells: Vec<Cell> = []
+    offset: u64 = 0
+    full: bool = false
+    row_limit: bool = false
+    skip: u64 = 0
+    remaining: u64 = std.u64.MAX
+    deadline: u64 = std.u64.MAX
+}
+
+priv fn expired(mut out: ResultSet) -> bool needs { std.sys.Clock } {
+    if std.sys.Clock.now() >= out.deadline { out.error = "query deadline exceeded" }
+    !out.error.is_empty()
+}
+
+priv fn payload_filter(q: Query) -> bool {
+    !q.span_id.is_empty() || !q.contains.is_empty() || !q.trace_id.is_empty() || q.status_code.is_some()
+}
+
+// A missing literal excludes a point only when JSON escaping cannot hide it.
+// Always check candidates with the same typed comparison as aggregations.
+priv fn raw_match(header: str, attrs: str, q: Query) -> bool fails { std.json.Bad } {
+    for f in q.filters {
+        if f.key.starts_with("resource.") || f.key.starts_with("scope.") { continue }
+        if !f.value.is_empty() && !attrs.contains(f.value) && !attrs.contains("\\") { return false }
+    }
+    let sel = Selector { matches: true }
+    select_labels(header,attrs,q,mut sel)?
+    sel.matches
+}
+
+priv fn select_points(b: Batch, q: Query, mut out: ResultSet) needs { std.sys.Clock } fails { Invalid, std.json.Bad } {
+    // Named counts are common during ingestion. They need one bit of
+    // selection per descriptor and never materialize a row or a group.
+    if q.op == "raw" && !q.page && q.filters.is_empty() && !payload_filter(q) && out.rows.len() >= q.limit && out.resolution == 0 {
+        let matched = Vec.with_capacity<bool>(b.headers.len())
+        for s in b.headers {
+            if q.name is .Some(name) {
+                matched.push(std.json.Cursor.new(s).field("name")?.as_str()? == name)
+            } else { matched.push(true) }
+        }
+        for p in b.rows {
+            if p.series >= b.header_ids.len() { fail Invalid {} }
+            if (q.signal == .Metrics || p.start >= q.minimum) && matched[b.header_ids[p.series]] && p.time >= q.start && p.time < q.end { out.count += 1 }
+        }
+        return
+    }
+    if q.page && out.skip >= out.offset && out.skip-out.offset >= b.rows.len() {
+        let n = std.num.min(out.remaining,b.rows.len())
+        out.offset += n
+        out.remaining -= n
+        return
+    }
+    let headers = Vec.with_capacity<Selector>(b.headers.len())
+    for h in b.headers {
+        let sel = selector(h,q)?
+        if sel.matches && (q.op == "rate" || (q.percentile > 0 && !sel.delta)) {
+            if out.headers.lookup(h) is .Some(id) { sel.identity = id }
+            else {
+                out.bytes += h.len()+192
+                if out.bytes > 16777216 { out.error = "query state limit exceeded"; return }
+                sel.identity = out.headers.len()
+                out.headers.insert(h.clone(),sel.identity)
+                if q.op == "rate" { out.rate_ids.push(Map.new<str,u64>()) }
+            }
+        }
+        // A matching header covers every series. A miss can still match
+        // a point attribute with a literal resource. or scope. prefix.
+        if sel.matches && q.op == "raw" && !q.filters.is_empty() {
+            let key = q.filters[0].key
+            if key.starts_with("resource.") || key.starts_with("scope.") {
+                sel.header_match = raw_match(h,"[]",q)?
+            }
+        }
+        headers.push(move sel)
+    }
+    // The position table stays small even for a highly selective scan.
+    let positions = Vec.filled<u64>(b.series.len(),std.u64.MAX)
+    let selected = Vec.new<Selector>()
+    let dictionaries = Map.new<u64,u64>()
+    let annotation: u64 = 0
+    for index in 0..b.rows.len() {
+        let p = b.rows[index]
+        if out.remaining == 0 || (q.page && out.rows.len() >= q.limit) { return }
+        out.remaining -= 1
+        out.offset += 1
+        if out.offset%1024 == 0 && expired(mut out) { return }
+        if out.offset <= out.skip || p.time >= q.end || (q.signal != .Metrics && p.start < q.minimum) { continue }
+        if p.time < q.start {
+            if out.resolution == 0 { continue }
+            while annotation < b.annotations.len() && b.annotations[annotation].row < index { annotation += 1 }
+            if annotation == b.annotations.len() || b.annotations[annotation].row != index { continue }
+            let .Some(r) = b.annotations[annotation].summary else { continue }
+            if r.last < q.start { continue }
+        }
+        if p.series >= b.header_ids.len() { fail Invalid {} }
+        let h = b.header_ids[p.series]
+        if !headers[h].matches { continue }
+        if q.op == "metrics" {
+            if !q.filters.is_empty() {
+                let sel = headers[h].clone()
+                select_labels(b.headers[h],b.series[p.series],q,mut sel)?
+                if !sel.matches { continue }
+            }
+            out.count += 1
+            while annotation < b.annotations.len() && b.annotations[annotation].row < index { annotation += 1 }
+            if annotation < b.annotations.len() && b.annotations[annotation].row == index && b.annotations[annotation].summary is .Some(r) {
+                out.count += r.count-1
+            }
+            if headers[h].window == std.u64.MAX {
+                discover(q,b.headers[h],"",mut out)?
+                headers[h].window = 0
+            }
+            continue
+        }
+        if q.op == "raw" {
+            if !q.filters.is_empty() && !headers[h].header_match {
+                if positions[p.series] == std.u64.MAX {
+                    positions[p.series] = if raw_match(b.headers[h],b.series[p.series],q)? { 1 } else { 0 }
+                }
+                if positions[p.series] == 0 { continue }
+            }
+        } else {
+            if positions[p.series] == std.u64.MAX {
+                let sel = headers[h].clone()
+                select_labels(b.headers[h],b.series[p.series],q,mut sel)?
+                positions[p.series] = selected.len()
+                selected.push(move sel)
+            }
+            if !selected[positions[p.series]].matches { continue }
+        }
+        if !b.span_keys.is_empty() {
+            if p.value >= b.span_keys.len()/16 { fail Invalid {} }
+            if !span_matches(b,p.value,q) { continue }
+            if out.rows.len() < q.limit && p.value >= b.payloads.len() { fail Invalid {} }
+        } else if q.signal != .Metrics && (payload_filter(q) || out.rows.len() < q.limit) {
+            if p.value >= b.payloads.len() { fail Invalid {} }
+            if payload_filter(q) && !record_matches(b.payloads[p.value],q)? { continue }
+        }
+        out.count += 1
+        let s = b.series[p.series]
+        while annotation < b.annotations.len() && b.annotations[annotation].row < index { annotation += 1 }
+        let annotated = annotation < b.annotations.len() && b.annotations[annotation].row == index
+        if annotated && b.annotations[annotation].summary is .Some(r) {
+            if p.time < q.start || r.last >= q.end || (q.step > 0 && p.time/q.step != r.last/q.step) {
+                out.error = "requested interval splits a downsampled bucket"
+                return
+            }
+            if q.op == "attributes" { out.count += r.count-1 }
+            if q.op == "raw" { out.detail_lost = true }
+        }
+        if q.op != "raw" {
+            if annotated && (b.annotations[annotation].flags & 1) != 0 && q.op != "attributes" { continue }
+            aggregate(q,b,p,s,if annotated { annotation } else { std.u64.MAX },mut selected[positions[p.series]],mut out)?
+            if !out.error.is_empty() { return }
+            continue
+        }
+        if out.row_limit || out.rows.len() >= q.limit { continue }
+        let extra: u64 = 0
+        let head = b.headers[h]
+        if !head.ends_with("}") { fail Invalid {} }
+        let row = head[..head.len()-1].clone()
+        row.push(",\"attributes\":$s")
+        if !b.dictionaries.is_empty() {
+            let id = b.dictionary_ids[h]
+            if q.page { row.push(",\"dictionary\":\"${b.dictionaries[id]}\"") }
+            else {
+                let index = dictionaries.lookup(id) ?? out.dictionaries.len()
+                if index == out.dictionaries.len() {
+                    extra = b.dictionaries[id].len()+4
+                }
+                row.push(",\"dictionaryIndex\":$index")
+            }
+        }
+        if !b.span_keys.is_empty() { push_span(mut row,b,p)? }
+        else if q.signal != .Metrics {
+            let record = b.payloads[p.value]
+            if !record.starts_with("{") { fail Invalid {} }
+            if q.signal == .Logs { row.push(",\"time\":${p.time},\"severityNumber\":${p.start},") }
+            else { row.push(",\"time\":${p.time},\"duration_ns\":${p.start},") }
+            row.push(record[1..])
+        } else {
+            let kind = std.json.Cursor.new(head).field("type")?.as_str()?
+            if structured(kind) && annotated && b.annotations[annotation].summary is .Some(r) {
+                row.push(",\"last\":${r.last},\"samples\":${r.count}")
+            }
+            let value = if !structured(kind) && annotated && b.annotations[annotation].summary is .Some(r) {
+                let last = ""
+                if r.final_bits is .Some(bits) {
+                    let n = if kind.ends_with(".int") { std.json.encode(bits.cast_signed()) } else { decimal(std.f64.from_bits(bits)) }
+                    last = ",\"lastValue\":$n"
+                }
+                "{\"count\":${r.count},\"min\":${decimal(r.min)},\"max\":${decimal(r.max)},\"sum\":${decimal(r.sum)},\"last\":${r.last}$last}"
+            } else if annotated && b.annotations[annotation].missing { "null" } else if structured(kind) {
+                if p.value >= b.payloads.len() { fail Invalid {} }
+                b.payloads[p.value].clone()
+            } else if kind.ends_with(".int") { std.json.encode(p.value.cast_signed()) }
+            else { decimal(std.f64.from_bits(p.value)) }
+            if annotated {
+                let a = b.annotations[annotation]
+                if a.flags != 0 { row.push(",\"flags\":${a.flags}") }
+                row.push(a.exemplars)
+            }
+            row.push(",\"time\":${p.time},\"start\":${p.start},\"value\":$value}")
+        }
+        if out.bytes+extra+row.len()+out.rows.len() > (if q.correlate { 4193280u64 } else { 8388608u64 }) {
+            if !q.page && q.signal == .Profiles && !out.rows.is_empty() {
+                out.row_limit = true
+                continue
+            }
+            if q.page && !out.rows.is_empty() {
+                out.full = true
+                out.offset -= 1
+                out.count -= 1
+                out.remaining += 1
+                return
+            }
+            out.error = "response exceeds 8 MiB"
+            return
+        }
+        if extra > 0 {
+            let id = b.dictionary_ids[h]
+            dictionaries.insert(id,out.dictionaries.len())
+            out.dictionaries.push(b.dictionaries[id].clone())
+        }
+        out.bytes += extra+row.len()
+        out.rows.push(move row)
+    }
+}
+
+priv fn fits(r: Reduced, m: Manifest, q: Query) -> bool {
+    q.op != "raw" && (q.step == 0 || q.step%r.step == 0) &&
+        (q.start <= m.first || q.start%r.step == 0) && (q.end > m.last || q.end%r.step == 0)
+}
+
+priv struct ScanEntry {
+    id: u64
+    size: u64
+    live_rows: u64 = 0
+    manifest: Option<Manifest> = .None
+    published: bool = false
+    cold: bool = false
+    trace_match: Option<bool> = .Some(true)
+}
+
+priv fn prefer_remote(e: ScanEntry, m: Manifest, q: Query) -> bool {
+    if !e.published { return false }
+    if e.size == 0 && e.live_rows == 0 { return true }
+    if m.local_roll is .Some(local) {
+        if fits(local,m,q) { return false }
+        if m.remote_roll is .Some(other) { return fits(other,m,q) || other.step < local.step }
+        return true
+    }
+    false
+}
+
+// Only the probe result crosses the catalog lock. Copying the whole
+// filter would allocate up to 32 MiB per 1,024-entry scan chunk.
+priv fn snapshot(e: Entry, q: Query) -> ScanEntry {
+    let copy = ScanEntry { id: e.id, cold: e.cold, size: e.size, live_rows: e.live_rows, manifest: e.manifest.clone() }
+    if e.size == 0 && !q.trace_bytes.is_empty() && e.bloom is .Some(bits) && e.manifest is .Some(m) && overlaps(m,q.start,q.end) {
+        copy.trace_match = if bits.is_empty() { .None } else { .Some(possible_trace(bits,q.trace_bytes,m.checksum ?? 0)) }
+    }
+    move copy
+}
+
+priv fn published_now(db: Engine, id: u64) -> bool fails { Invalid } {
+    let .Ok(cat) = try db.state.recv() else { fail Invalid {} }
+    let published = id <= cat.head && id > cat.floor
+    restore(db,move cat)
+    published
+}
+
+priv fn scan_one(db: Engine, e: ScanEntry, q: Query, mut out: ResultSet)
+    needs { std.sys.Fs, Native, std.sys.Clock } fails { Invalid, std.sys.IoError, std.json.Bad, std.Malformed, proto.Error } {
+    let root = db.config.root
+    let id = e.id
+    if e.manifest is .Some(m) {
+        if !overlaps(m,q.start,q.end) { return }
+        if q.page && out.skip >= std.num.min(out.remaining,m.count) && m.local_roll.is_none() && m.remote_roll.is_none() { return }
+        let remote = prefer_remote(e,m,q)
+        if remote && !q.trace_bytes.is_empty() {
+            let .Some(candidate) = e.trace_match else { fail Invalid {} }
+            if !candidate { return }
+            if e.cold {
+                if expired(mut out) { fail Invalid {} }
+                let meta = std.json.decode_bytes<Manifest>(std.sys.Fs.read("$root/$id.json")?)?
+                if meta.id != id || meta.checksum != m.checksum { fail Invalid {} }
+                let .Some(bits) = unpack_filter(mut meta) else { fail Invalid {} }
+                if bits.is_empty() { fail Invalid {} }
+                if !possible_trace(bits,q.trace_bytes,m.checksum ?? 0) { return }
+            }
+        }
+        let roll = if remote { m.remote_roll } else { m.local_roll }
+        if remote && roll.is_none() && m.format == 0 && e.live_rows == 0 && m.columns is .Some(cols) &&
+           !q.page && q.op == "raw" && q.filters.is_empty() && q.name.is_none() && out.rows.len() >= q.limit {
+            if remote_count("${db.config.remote}/$id.seg",cols,m,q,mut out)? { return }
+        }
+        let suffix = local_suffix(m)
+        let data: Option<Vec<u8>> = if remote { .None } else { try std.sys.Fs.read("$root/$id.$suffix") }
+        let bytes = if data is .Some(local) { move local }
+                    // Publication and eviction can finish after the snapshot.
+                    else if e.published || (!db.config.remote.is_empty() && published_now(db,id)?) {
+                        roll = m.remote_roll
+                        // A slow object must not hold the scan slot beyond
+                        // the query budget. A zero curl timeout is unlimited.
+                        let t = std.sys.Clock.now()
+                        if t >= out.deadline { fail Invalid {} }
+                        let ms = (out.deadline-t+999999)/1000000
+                        let ext = if roll.is_some() { "roll" } else { "seg" }
+                        consume(Native.request("${db.config.remote}/$id.$ext",0,b"",ms))?
+                    } else { fail Invalid {} }
+        if roll is .Some(r) {
+            out.resolution = std.num.max(out.resolution,r.step)
+            if r.count == 0 || r.count > m.count || std.hash.xxh64(bytes,r.count) != r.checksum { fail Invalid {} }
+            if q.page { out.error = "raw streaming requires original samples"; return }
+            let reduced = m.clone()
+            reduced.count = r.count
+            let batch = decode_segment(bytes,reduced,.Full)?
+            select_points(batch,q,mut out)?
+            return
+        }
+        if q.page && out.skip >= std.num.min(out.remaining,m.count) { return }
+        // Even a count must detect a missing or damaged object. Legacy
+        // manifests have no checksum and still take the full decode path.
+        if m.checksum is .Some(expected) {
+            if std.hash.xxh64(bytes,m.count) != expected { fail Invalid {} }
+            if q.signal == .Traces && (q.span_id.is_empty() || !q.trace_id.is_empty()) && payload_filter(q) && m.format == 0 && bytes.len() >= 8 && word_prefix(bytes) == "GT01" {
+                let count_only = q.span_id.is_empty() && !q.page && out.rows.len() >= q.limit && q.minimum == 0 &&
+                    q.start <= m.first && q.end > m.last && q.name.is_none() && q.filters.is_empty() && e.live_rows == 0
+                if count_only || !q.trace_bytes.is_empty() {
+                    let hits = span_key_count(bytes,m.count,q,!count_only)?
+                    if count_only || hits == 0 { out.count += hits; return }
+                }
+            }
+            if q.op == "raw" && !q.page && q.filters.is_empty() && !payload_filter(q) && q.name.is_none() && out.rows.len() >= q.limit {
+                let n = if e.live_rows > 0 { e.live_rows } else { m.count }
+                if n > m.count { fail Invalid {} }
+                if q.minimum == 0 && q.start <= m.first && q.end > m.last {
+                    out.count += n
+                } else {
+                    let points = decode_segment(bytes,m,.Times)?
+                    for p in points.rows[..n] {
+                        if p.start >= q.minimum && p.time >= q.start && p.time < q.end { out.count += 1 }
+                    }
+                }
+                return
+            }
+        }
+        let headers_only = q.signal == .Metrics && q.filters.is_empty() && (q.op == "metrics" || (q.op == "raw" && out.rows.len() >= q.limit))
+        let labels_only = q.signal != .Metrics && !payload_filter(q) && out.rows.len() >= q.limit
+        let point_filter = q.op == "raw" && !q.filters.is_empty() && !q.filters[0].value.is_empty() &&
+                           !q.filters[0].key.starts_with("resource.") && !q.filters[0].key.starts_with("scope.")
+        let projection: Projection = if q.signal == .Traces && payload_filter(q) { .Span(q.trace_bytes.clone(),q.span_id.is_empty() && out.rows.len() >= q.limit) }
+                                     else if q.signal != .Metrics && !q.trace_id.is_empty() { .Trace(q.trace_id.clone()) }
+                                     else if point_filter { .Attribute(q.filters[0].value.clone(),labels_only) }
+                                     else if labels_only { .Labels }
+                                     else if headers_only { .Headers }
+                                     else if q.name is .Some(name) { .Named(name.clone()) }
+                                     else { .Full }
+        let batch = decode_segment(bytes,m,projection)?
+        // A later append can be part of the seal that replaced this WAL.
+        if e.live_rows > 0 { batch.rows.truncate(e.live_rows) }
+        select_points(batch,q,mut out)?
+    } else {
+        // A seal can finish between the catalog snapshot and the WAL read.
+        let wal: Option<Vec<u8>> = try std.sys.Fs.read("$root/$id.wal")
+        if wal is .Some(data) {
+            if data.len() < e.size { fail Invalid {} }
+            let prefix = data[..e.size]
+            if e.live_rows == 0 {
+                select_points(replay(prefix,q.signal)?,q,mut out)?
+                return
+            }
+            // Filtering live frames does not require merging dictionaries.
+            // Keep at most one decoded request per scan in memory.
+            let count_only = q.minimum == 0 && !payload_filter(q) && q.op == "raw" && !q.page && q.filters.is_empty() && q.name.is_none() && out.rows.len() >= q.limit && q.start == 0 && q.end == std.u64.MAX
+            let at: u64 = 0
+            while at < e.size {
+                if !out.error.is_empty() || out.full || (q.page && out.rows.len() >= q.limit) { return }
+                let end = frame_end(prefix,at)?
+                if end == 0 { fail Invalid {} }
+                if !count_only {
+                    select_points(parse_export(prefix[at+24..end],q.signal)?,q,mut out)?
+                }
+                at = end
+            }
+            if count_only { out.count += e.live_rows }
+        } else {
+            let m = std.json.decode_bytes<Manifest>(std.sys.Fs.read("$root/$id.json")?)?
+            let published = published_now(db,id)?
+            let bloom = unpack_filter(mut m)
+            let copy = snapshot(Entry { manifest: .Some(m), bloom, id, size: 0, live_rows: e.live_rows },q)
+            copy.published = published
+            scan_one(db,copy,q,mut out)?
+        }
+    }
+}
+
+priv fn scan(db: Engine, q: Query, deadline: u64 = 0) -> str needs { std.sys.Fs, Native, std.sys.Clock } {
+    let out = ResultSet { deadline: if deadline == 0 { std.sys.Clock.now()+5000000000 } else { deadline } }
+    let resume: u64 = 0
+    let last: u64 = 0
+    let cap: u64 = 0
+    let index: u64 = 0
+    let end: u64 = 0
+    let tail = ScanEntry { id: 0, size: 0 }
+    let next = ""
+    // Local expiry is paused during a scan. In remote mode eviction keeps
+    // the manifest. Only the last WAL can grow, so pin that entry and read
+    // the rest of the catalog in bounded chunks without holding it over I/O.
+    loop {
+        let .Ok(cat) = try db.state.recv() else { return "{\"complete\":false}" }
+        if end == 0 {
+            end = cat.entries.len()
+            if end > 0 {
+                tail = snapshot(cat.entries[end-1],q)
+                last = tail.id
+                cap = tail.live_rows
+            }
+            if !q.cursor.is_empty() {
+                resume = q.cursor[0]
+                last = q.cursor[2]
+                cap = q.cursor[3]
+                let high = end
+                while index < high {
+                    let mid = index+(high-index)/2
+                    if cat.entries[mid].id < resume { index = mid+1 } else { high = mid }
+                }
+            }
+        }
+        let stop = std.num.min(index+1024,end)
+        let entries = Vec.with_capacity<ScanEntry>(stop-index)
+        while index < stop {
+            if index+1 == end { entries.push(tail.clone()) }
+            else { entries.push(snapshot(cat.entries[index],q)) }
+            let id = cat.entries[index].id
+            let pos = entries.len()-1
+            entries[pos].published = id <= cat.head && id > cat.floor
+            index += 1
+        }
+        restore(db,move cat)
+        for e in entries {
+            if e.id > last { index = end; break }
+            if expired(mut out) { break }
+            if out.missing.len() >= 10000 { out.error = "too many missing segments"; break }
+            if resume != 0 && e.id != resume { out.missing.push(resume) }
+            let generation: u64 = 0
+            if q.page {
+                if e.manifest is .Some(m) { generation = m.replaces ?? 0 }
+                if e.id == resume && generation != (if q.cursor.len() == 5 { q.cursor[4] } else { 0 }) {
+                    out.error = "segment compacted during pagination"
+                    break
+                }
+            }
+            out.skip = if e.id == resume { q.cursor[1] } else { 0 }
+            resume = 0
+            out.offset = 0
+            out.remaining = if e.id == last && cap > 0 { cap } else { std.u64.MAX }
+            let before = out.count
+            let len = out.rows.len()
+            let ok: Option<()> = try scan_one(db,e,q,mut out)
+            if ok.is_none() {
+                out.count = before
+                out.rows.truncate(len)
+                out.missing.push(e.id)
+                if q.op != "raw" { out.error = "aggregate input unavailable"; break }
+            }
+            if q.page && (out.full || out.rows.len() >= q.limit) {
+                let version = if generation == 0 { "" } else { ",$generation" }
+                next = ",\"next\":[${e.id},${out.offset},$last,$cap$version]"
+                break
+            }
+        }
+        if index >= end || !next.is_empty() || !out.error.is_empty() { break }
+    }
+    if resume != 0 { out.missing.push(resume) }
+    let truncated = out.count > out.rows.len()
+    if q.page { truncated = !next.is_empty() }
+    else if q.op != "raw" && out.error.is_empty() { truncated = finish(q,mut out) }
+    let detail = if out.resolution > 0 { ",\"resolution_ns\":${out.resolution},\"detail_lost\":${out.detail_lost}" } else { "" }
+    if !out.dictionaries.is_empty() { detail.push(",\"dictionaries\":${std.json.encode(out.dictionaries)}") }
+    if expired(mut out) {
+        return "{\"complete\":false$detail,\"error\":${std.json.encode(out.error)},\"missing\":${std.json.encode(out.missing)},\"rows\":[]}"
+    }
+    "{\"count\":${out.count},\"complete\":${out.missing.is_empty() && !out.detail_lost}$detail,\"missing\":${std.json.encode(out.missing)},\"truncated\":$truncated$next,\"rows\":[${std.text.join(out.rows, ",")}]}"
+}

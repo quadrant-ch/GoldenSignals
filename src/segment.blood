@@ -1,0 +1,51 @@
+namespace golden
+
+@repr(C) @derive(Copy)
+pub struct Point {
+    series: u64
+    time: u64
+    value: u64
+    start: u64 = 0
+}
+
+priv fn put(mut dest: [u8], at: u64, word: u64) {
+    for i in 0..8 { dest[at + i] = ((word >> (i * 8)) & 255).to_u8() }
+}
+
+priv fn word(data: [u8], at: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..8 { v = (v << 8) | data[at + 7 - i].to_u64() }
+    v
+}
+
+// XOR keeps every bit of a floating-point value and accepts out-of-order points.
+priv fn pack(rows: [Point], mut dest: [u8]) -> u64 {
+    let n = rows.len()
+    if dest.len() != n * 32 { return 0 }
+    let prev = Point { series: 0, time: 0, value: 0 }
+    for i in 0..n {
+        let p = rows[i]
+        put(mut dest, i * 8, p.series)
+        put(mut dest, (n + i) * 8, p.time ^ prev.time)
+        put(mut dest, (2*n + i) * 8, p.value ^ prev.value)
+        put(mut dest, (3*n + i) * 8, p.start ^ prev.start)
+        prev = p
+    }
+    dest.len()
+}
+
+priv fn unpack(data: [u8], mut rows: [Point]) -> u64 {
+    let n = rows.len()
+    if data.len() != n * 32 { return 0 }
+    let prev = Point { series: 0, time: 0, value: 0 }
+    for i in 0..n {
+        prev = Point {
+            series: word(data, i * 8)
+            time: word(data, (n + i) * 8) ^ prev.time
+            value: word(data, (2*n + i) * 8) ^ prev.value
+            start: word(data, (3*n + i) * 8) ^ prev.start
+        }
+        rows[i] = prev
+    }
+    n
+}

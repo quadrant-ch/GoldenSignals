@@ -1,0 +1,52 @@
+namespace golden
+
+// Configured tokens contain only visible ASCII. Compare the borrowed
+// credential directly, without copying or splitting a request header.
+priv fn bearer(value: [u8], expected: str) -> bool {
+    if value.len() < 8 || !std.bytes.eq_ignore_ascii_case(value,0,6,"Bearer") || value[6] != 32 { return false }
+    let start: u64 = 7
+    while start < value.len() && value[start] == 32 { start += 1 }
+    std.crypto.ct_eq(value[start..],std.bytes.of_str(expected))
+}
+
+priv fn authorized(req: http.WireRequest, rx: [u8], expected: str) -> bool {
+    if expected.is_empty() { return true }
+    // Reject ambiguity if a proxy forwarded multiple credentials.
+    let lines = req.head.headers
+    let end = lines.off.to_u64()+lines.len.to_u64()
+    let .Ok(first) = try http.header(rx,req.head,"Authorization") else { return false }
+    let start = first.off.to_u64()+first.len.to_u64()
+    if start > end || !bearer(rx[first.off.to_u64()..start],expected) { return false }
+    let rest = std.bytes.Span { off: start.to_u32(), len: (end-start).to_u32() }
+    (try http.header_in(rx,rest,"Authorization")).is_err()
+}
+
+priv fn rpc_authorized(call: grpc.ServerCall, expected: str) -> bool {
+    if expected.is_empty() { return true }
+    let headers = call.metadata().get_all("authorization")
+    headers.len() == 1 && bearer(std.bytes.of_str(headers[0]),expected)
+}
+
+priv fn ready(db: Engine) -> bool {
+    let .Ok(cat) = try db.state.recv() else { return false }
+    defer restore(db,move cat)
+    !cat.failed && cat.pending < 256 && cat.pending_bytes < 33554432 &&
+        disk_used(db.disk) < db.config.budget
+}
+
+priv fn metrics(cat: Catalog, cpu: f64, peak: u64, disk: u64, counters: str) -> http.Response {
+    let body = "gs_accepted_batches_total ${cat.accepted}\ngs_wal_commits_total ${cat.commits}\ngs_wal_nanoseconds_total ${cat.wal_ns}\ngs_validation_nanoseconds_total ${cat.validation_ns}\n"
+    body.push("gs_pending_segments ${cat.pending}\ngs_pending_bytes ${cat.pending_bytes}\ngs_local_bytes $disk\ngs_compactions_total ${cat.compacted}\ngs_maintenance_errors_total ${cat.maintenance_errors}\n")
+    body.push("gs_process_cpu_seconds_total $cpu\ngs_process_peak_resident_bytes ${peak*1024}\n")
+    body.push(counters)
+    http.Response.text(200,move body).with_content_type("text/plain; version=0.0.4; charset=utf-8")
+}
+
+priv fn await_stop(signals: std.sys.SignalWatcher, port: u16)
+    needs { std.sys.Signals, std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("http://127.0.0.1:$port\n")?
+    while std.sys.Signals.wait(signals,.None)?.is_none() {}
+}
+
+priv fn acquire(flag: std.sync.Atomic<bool>) -> bool { flag.compare_exchange(false,true,.AcqRel,.Acquire).1 }
+priv fn release(flag: std.sync.Atomic<bool>) { flag.store(false,.Release) }

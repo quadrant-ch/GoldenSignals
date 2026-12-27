@@ -1,0 +1,95 @@
+namespace golden
+
+// Order negative buckets by descending index, then zero, then positives.
+// The gap around zero accommodates a signed OTLP offset on each side.
+priv const ZERO_BIN: u64 = 8589934592
+
+priv struct Distribution {
+    scale: i64
+    threshold: f64
+    keys: Vec<u64> = []
+    counts: Map<u64,u64> = Map.new<u64,u64>()
+}
+
+priv fn bin(mut d: Distribution, key: u64, count: u64, mut bytes: u64) -> bool {
+    if count == 0 { return true }
+    let old = d.counts.lookup(key) ?? 0
+    if old == 0 {
+        bytes += 80
+        if bytes > 16777216 || d.keys.len() >= 65536 { return false }
+        d.keys.push(key)
+    }
+    if std.u64.MAX-old < count { return false }
+    d.counts.insert(key,old+count)
+    true
+}
+
+// The signed OTLP index is biased by 2^32. Dividing the biased value
+// before removing the bias gives floor division for negative indexes.
+priv fn lower_key(key: u64, shift: u64) -> u64 {
+    if key == ZERO_BIN || shift == 0 { return key }
+    let index = if key > ZERO_BIN { key-ZERO_BIN } else { ZERO_BIN-key }
+    let offset = (index >> shift)+4294967296-(4294967296u64 >> shift)
+    if key > ZERO_BIN { ZERO_BIN+offset } else { ZERO_BIN-offset }
+}
+
+priv fn lower(mut d: Distribution, scale: i64, mut bytes: u64) -> bool {
+    if scale >= d.scale { return true }
+    let next = Distribution { scale, threshold: d.threshold }
+    bytes -= d.keys.len()*80
+    for key in d.keys {
+        if !bin(mut next,lower_key(key,(d.scale-scale).to_u64()),d.counts.lookup(key) ?? 0,mut bytes) { return false }
+    }
+    d = move next
+    true
+}
+
+priv fn add_distribution(data: str, mut cell: Cell, mut bytes: u64) -> bool fails { Invalid, std.json.Bad } {
+    if !cell.buckets.is_empty() { return false }
+    let doc = std.json.Cursor.new(data)
+    let scale = doc.field("scale")?.as_i64()?
+    let threshold = doc.field("zeroThreshold")?.as_f64()?
+    if scale < -10 || scale > 20 || !threshold.is_finite() || threshold < 0.0 { return false }
+    let d = std.mem.replace(mut cell.exp,.None) ?? Distribution { scale, threshold }
+    if d.keys.is_empty() { d.scale = scale; d.threshold = threshold }
+    let expected = number(doc.field("count")?.as_str()?)?
+    if expected > 0 && (threshold != d.threshold || !lower(mut d,scale,mut bytes)) { return false }
+    let shift = if scale > d.scale { (scale-d.scale).to_u64() } else { 0u64 }
+    let total = number(doc.field("zeroCount")?.as_str()?)?
+    if !bin(mut d,ZERO_BIN,total,mut bytes) { return false }
+    for side in ["negative","positive"] {
+        let .Some(v) = doc.opt_field(side)? else { continue }
+        let index = v.field("offset")?.as_i64()?+4294967296
+        let counts = v.field("bucketCounts")?
+        while counts.next_elem()? is .Some(n) {
+            let count = number(n.as_str()?)?
+            if index <= 0 || index >= 8589934592 || count > std.u64.MAX-total { return false }
+            let key = if side == "positive" { ZERO_BIN+index.to_u64() } else { ZERO_BIN-index.to_u64() }
+            if !bin(mut d,lower_key(key,shift),count,mut bytes) { return false }
+            total += count
+            index += 1
+        }
+    }
+    cell.exp = .Some(move d)
+    total == expected
+}
+
+priv fn distribution_rank(d: Distribution, rank: u64) -> Option<f64> {
+    let keys = d.keys.clone()
+    keys.sort()
+    let total = 0.0
+    for key in keys { total += (d.counts.lookup(key) ?? 0).to_f64() }
+    let target = total*(rank.to_f64()/100.0)
+    for key in keys {
+        let n = (d.counts.lookup(key) ?? 0).to_f64()
+        if target > n { target -= n; continue }
+        if key == ZERO_BIN { return .Some(0.0) }
+        let positive = key > ZERO_BIN
+        let index = (if positive { key-ZERO_BIN } else { ZERO_BIN-key }).to_f64()-4294967296.0
+        let fraction = if positive { target/n } else { 1.0-target/n }
+        let v = std.f64.exp2((index+fraction)/std.f64.exp2(d.scale.to_f64()))
+        if !v.is_finite() { return .None }
+        return .Some(if positive { v } else { -v })
+    }
+    .None
+}

@@ -1,0 +1,5 @@
+Package {
+    name: "schema"
+    entry: "schema.main"
+    deps: [Dep { name: "proto.gen", source: .Blood }]
+}

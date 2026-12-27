@@ -1,0 +1,13 @@
+# gcr.io/distroless/static-debian13:nonroot (linux/amd64)
+# The release supplies its own matching glibc loader and shared libraries.
+FROM gcr.io/distroless/static-debian13@sha256:89e00a7e78df216bcbf495e7f43135f03ddbd3e98024a4104731872d6c8cf3c6
+COPY bin/gs /opt/gs/bin/gs
+COPY lib/ /opt/gs/lib/
+COPY LICENSE /opt/gs/LICENSE
+COPY notices/ /opt/gs/notices/
+ENV SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
+COPY --chown=65532:65532 data/ /data/
+USER 65532:65532
+WORKDIR /data
+ENTRYPOINT ["/opt/gs/lib/ld-linux-x86-64.so.2","--inhibit-rpath","","--library-path","/opt/gs/lib","/opt/gs/bin/gs"]
+CMD ["serve","/data","native","4318"]

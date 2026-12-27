@@ -1,0 +1,36 @@
+namespace golden
+
+@derive(std.Json)
+priv struct Manifest {
+    id: u64
+    format: u64
+    first: u64
+    last: u64
+    count: u64
+    checksum: Option<u64> = .None
+    replaces: Option<u64> = .None
+    sealed: Option<u64> = .None
+    local_roll: Option<Reduced> = .None
+    remote_roll: Option<Reduced> = .None
+    columns: Option<Columns> = .None
+    trace_filter: Option<TraceFilter> = .None
+}
+
+priv fn describe(rows: [Point], id: u64, format: u64) -> Manifest {
+    let first = std.u64.MAX
+    let last: u64 = 0
+    for row in rows {
+        first = std.num.min(first, row.time)
+        last = std.num.max(last, row.time)
+    }
+    Manifest { id, format, first, last, count: rows.len() }
+}
+
+priv fn overlaps(m: Manifest, start: u64, end: u64) -> bool {
+    m.first < end && m.last >= start
+}
+
+priv fn evictable(id: u64, published: u64, sealed: u64, now: u64, window: u64, incoming: u64, available: u64, remote: bool) -> bool {
+    let expired = now >= sealed && now - sealed >= window
+    if remote { id <= published && (expired || incoming > available) } else { expired }
+}

@@ -1,0 +1,137 @@
+namespace golden
+
+// Store the shared OTLP dictionary once per export. Keeping the
+// profile message intact preserves stack indexes and original payloads.
+priv fn parse_profiles(body: [u8]) -> Batch fails { Invalid, proto.Error } {
+    let req = opentelemetry.proto.collector.profiles.v1development.ExportProfilesServiceRequest.decode(body,proto.Options {})?
+    let b = Batch {}
+    let dict = req.dictionary ?? opentelemetry.proto.profiles.v1development.ProfilesDictionary {}
+    validate_dictionary(dict)?
+    let encoded = base64(dict.encode())
+    b.weight += encoded.len()
+    b.dictionaries.push(move encoded)
+    for rp in req.resource_profiles {
+        let resource_data = rp.resource.clone()
+        if resource_data is .Some(r) { check_keys(r.attributes,dict.string_table)? }
+        let resource = resource_json(resource_data,dict.string_table)?
+        for sp in rp.scope_profiles {
+            if sp.r#scope is .Some(scope_data) { check_keys(scope_data.attributes,dict.string_table)? }
+            let context = context_json(resource,sp.r#scope,rp.schema_url,sp.schema_url,dict.string_table)?
+            let headers = Map.new<str,u64>()
+            let ids = Map.new<u64,u64>()
+            for p in sp.profiles {
+                if !p.profile_id.is_empty() && p.profile_id.len() != 16 { fail Invalid {} }
+                let name = "profile"
+                let unit = ""
+                if p.sample_type is .Some(t) {
+                    reference(t.type_strindex,dict.string_table.len())?
+                    reference(t.unit_strindex,dict.string_table.len())?
+                    if t.unit_strindex != 0 { unit = dict.string_table[t.unit_strindex.to_u64()].clone() }
+                    if t.type_strindex != 0 {
+                        name = dict.string_table[t.type_strindex.to_u64()].clone()
+                    }
+                }
+                if p.period_type is .Some(t) {
+                    reference(t.type_strindex,dict.string_table.len())?
+                    reference(t.unit_strindex,dict.string_table.len())?
+                }
+                for sample in p.samples {
+                    reference(sample.stack_index,dict.stack_table.len())?
+                    reference(sample.link_index,dict.link_table.len())?
+                    references(sample.attribute_indices,dict.attribute_table.len())?
+                    if !sample.values.is_empty() && !sample.timestamps_unix_nano.is_empty() && sample.values.len() != sample.timestamps_unix_nano.len() { fail Invalid {} }
+                }
+                let key = "${name.len()}:$name$unit"
+                let h = headers.lookup(key) ?? b.headers.len()
+                if h == b.headers.len() {
+                    headers.insert(move key,h)
+                    b.headers.push("$context,\"type\":\"profile\",\"schemaVersion\":\"1.10.0\",\"name\":${std.json.encode(name)},\"unit\":${std.json.encode(unit)}}")
+                    b.dictionary_ids.push(0)
+                }
+                let attrs = profile_attributes(p.attribute_indices,dict)?
+                add(mut b,mut ids,"","profile",move attrs,p.time_unix_nano,p.duration_nano,b.payloads.len(),.Some(h))?
+                payload(mut b,"{\"profileId\":\"${hex_id(p.profile_id)}\",\"samples\":${p.samples.len()},\"profile\":\"${base64(p.encode())}\"}")?
+            }
+        }
+    }
+    b
+}
+
+// Zero is OTLP's unset index. Check every nonzero reference once before
+// acknowledging the export, including indexes nested in attributes.
+priv fn reference(i: i32, n: u64) fails { Invalid } {
+    if i < 0 || (i != 0 && i.to_u64() >= n) { fail Invalid {} }
+}
+
+priv fn references(ids: [i32], n: u64) fails { Invalid } {
+    for i in ids { reference(i,n)? }
+}
+
+priv fn check_keys(attrs: [opentelemetry.proto.common.v1.KeyValue], strings: [str]) fails { Invalid } {
+    for a in attrs {
+        reference(a.key_strindex,strings.len())?
+        if a.value is .Some(v) { check_value(v,strings)? }
+    }
+}
+
+priv fn check_value(a: opentelemetry.proto.common.v1.AnyValue, strings: [str]) fails { Invalid } {
+    if a.value is .Some(v) {
+        match v {
+            .StringValueStrindex(i) => reference(i,strings.len())?,
+            .ArrayValue(arr) => { for item in arr.values { check_value(item,strings)? } },
+            .KvlistValue(list) => check_keys(list.values,strings)?,
+            _ => ()
+        }
+    }
+}
+
+priv fn validate_dictionary(d: opentelemetry.proto.profiles.v1development.ProfilesDictionary) fails { Invalid } {
+    let n = d.string_table.len()
+    for f in d.function_table {
+        reference(f.name_strindex,n)?
+        reference(f.system_name_strindex,n)?
+        reference(f.filename_strindex,n)?
+    }
+    for m in d.mapping_table {
+        reference(m.filename_strindex,n)?
+        references(m.attribute_indices,d.attribute_table.len())?
+    }
+    for a in d.attribute_table {
+        reference(a.key_strindex,n)?
+        reference(a.unit_strindex,n)?
+        if a.value is .Some(v) { check_value(v,d.string_table)? }
+    }
+    for l in d.location_table {
+        reference(l.mapping_index,d.mapping_table.len())?
+        references(l.attribute_indices,d.attribute_table.len())?
+        for line in l.lines { reference(line.function_index,d.function_table.len())? }
+    }
+    for s in d.stack_table { references(s.location_indices,d.location_table.len())? }
+    for link in d.link_table {
+        if (!link.trace_id.is_empty() && link.trace_id.len() != 16) || (!link.span_id.is_empty() && link.span_id.len() != 8) { fail Invalid {} }
+    }
+}
+
+priv fn profile_attributes(indices: [i32], d: opentelemetry.proto.profiles.v1development.ProfilesDictionary) -> str fails { Invalid } {
+    if indices.is_empty() { return "[]" }
+    let out = std.bytes.Bytes.new()
+    out.push_str("[")
+    for i in 0..indices.len() {
+        let id = indices[i]
+        if id < 0 || id.to_u64() >= d.attribute_table.len() { fail Invalid {} }
+        let a = d.attribute_table[id.to_u64()]
+        if a.key_strindex.to_u64() >= d.string_table.len() { fail Invalid {} }
+        if i > 0 { out.push_str(",") }
+        out.push_str("{\"key\":")
+        std.json.push_str(mut out,d.string_table[a.key_strindex.to_u64()])
+        if a.value is .Some(v) {
+            out.push_str(",\"value\":")
+            push_value(mut out,v,d.string_table)
+        }
+        out.push_str("}")
+        if out.view_of().len() > 67108864 { fail Invalid {} }
+    }
+    out.push_str("]")
+    let .Ok(text) = try out.into_str() else { fail Invalid {} }
+    text
+}

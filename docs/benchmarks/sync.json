@@ -1,0 +1,79 @@
+{
+  "ack_ms": {
+    "samples": 2048,
+    "median_ms": 3.1108,
+    "p95_ms": 6.1645,
+    "max_ms": 129.6077,
+    "over_50_ms": 29
+  },
+  "queue_ms": {
+    "samples": 2048,
+    "median_ms": 0.0283,
+    "p95_ms": 0.049,
+    "max_ms": 0.5878,
+    "over_50_ms": 0
+  },
+  "validation_ms": {
+    "samples": 2048,
+    "median_ms": 0.9407,
+    "p95_ms": 1.2136,
+    "max_ms": 5.6508,
+    "over_50_ms": 0
+  },
+  "wal_ms": {
+    "samples": 2048,
+    "median_ms": 1.4937,
+    "p95_ms": 4.2126,
+    "max_ms": 76.7143,
+    "over_50_ms": 27
+  },
+  "catalog_wait_ms": {
+    "samples": 2048,
+    "median_ms": 0.0001,
+    "p95_ms": 0.0004,
+    "max_ms": 0.0076,
+    "over_50_ms": 0
+  },
+  "mode_sync": {
+    "samples": 1,
+    "median_ms": 3.945,
+    "p95_ms": 3.945,
+    "max_ms": 3.945,
+    "over_50_ms": 0
+  },
+  "other_dir_sync": {
+    "samples": 1678,
+    "median_ms": 1.073,
+    "p95_ms": 2.495,
+    "max_ms": 76.44,
+    "over_50_ms": 1
+  },
+  "wal_sync": {
+    "samples": 2048,
+    "median_ms": 1.334,
+    "p95_ms": 2.581,
+    "max_ms": 75.536,
+    "over_50_ms": 1
+  },
+  "writer_dir_sync": {
+    "samples": 530,
+    "median_ms": 1.084,
+    "p95_ms": 28.335,
+    "max_ms": 39.49,
+    "over_50_ms": 0
+  },
+  "seg_sync": {
+    "samples": 521,
+    "median_ms": 1.19,
+    "p95_ms": 7.184,
+    "max_ms": 35.701,
+    "over_50_ms": 0
+  },
+  "json_sync": {
+    "samples": 521,
+    "median_ms": 0.843,
+    "p95_ms": 2.796,
+    "max_ms": 39.772,
+    "over_50_ms": 0
+  }
+}
